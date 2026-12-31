@@ -1,6 +1,6 @@
 #!/bin/sh
 # Standalone auto-updater for sing-box4asus on Asuswrt-Merlin.
-# - Core sing-box (SagerNet/sing-box linux-arm64-musl): auto-updates stable releases within same major version, with check + smoke tests + rollback.
+# - Core sing-box (SagerNet/sing-box linux-arm64-musl): auto-updates stable releases within same major.minor version (e.g. 1.14.x), with check + smoke tests + rollback.
 # - UI zashboard (Zephyruso/zashboard dist-no-fonts.zip): auto-updates with index.html check + HTTP 200 verification + rollback.
 # - Upstream Dr4tez/sing-box4asus: monitor-only (never overwrites local fork customizations).
 #
@@ -221,6 +221,27 @@ semver_gt() {
     }'
 }
 
+# Extracts "major.minor" from a semver string (strips leading v, -pre, +build).
+semver_major_minor() {
+    local _v="${1#v}" _maj _rest _min
+    _v="${_v%%+*}"
+    _v="${_v%%-*}"
+    case "$_v" in
+        *.*)
+            _maj="${_v%%.*}"
+            _rest="${_v#*.}"
+            _min="${_rest%%.*}"
+            case "${_maj}${_min}" in
+                ""|*[!0-9]*) return 1 ;;
+            esac
+            [ -n "$_maj" ] && [ -n "$_min" ] || return 1
+            printf '%s.%s' "$_maj" "$_min"
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 clash_api_get() {
     local _path="$1" _timeout="${2:-5}"
     if [ -n "${API_SECRET:-}" ]; then
@@ -364,6 +385,7 @@ log_msg "Starting sbs-auto-update (check_only=$CHECK_ONLY)."
 # 1. Core sing-box update check
 cur_ver="$(get_core_ver)"
 cur_major="${cur_ver%%.*}"
+cur_series="$(semver_major_minor "$cur_ver" || true)"
 core_version="$cur_ver"
 core_status="unknown"
 EXIT_ERR=0
@@ -374,16 +396,17 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
     sb_pre=$(jq -r '.prerelease // false' "$TMP/sb_rel.json")
     new_ver="${sb_tag#v}"
     new_major="${new_ver%%.*}"
+    new_series="$(semver_major_minor "$new_ver" || true)"
     sb_asset_url=$(jq -r '.assets[]? | select(.name | endswith("linux-arm64-musl.tar.gz")) | .browser_download_url' "$TMP/sb_rel.json" | head -n 1)
     sb_asset_name=$(jq -r '.assets[]? | select(.name | endswith("linux-arm64-musl.tar.gz")) | .name' "$TMP/sb_rel.json" | head -n 1)
     sb_asset_digest=$(jq -r '.assets[]? | select(.name | endswith("linux-arm64-musl.tar.gz")) | .digest // ""' "$TMP/sb_rel.json" | head -n 1)
     sb_sum_url=$(jq -r '.assets[]? | select(.name == "checksums.txt" or (.name | endswith("linux-arm64-musl.tar.gz.sha256"))) | .browser_download_url' "$TMP/sb_rel.json" | head -n 1)
 
-    if [ -z "$cur_ver" ] || [ -z "$cur_major" ]; then
+    if [ -z "$cur_ver" ] || [ -z "$cur_major" ] || [ -z "$cur_series" ]; then
         log_msg "ERROR: Could not determine current sing-box version; skipping auto-upgrade."
         core_status="version-unknown"
         EXIT_ERR=1
-    elif [ -z "$new_ver" ] || [ -z "$sb_asset_url" ]; then
+    elif [ -z "$new_ver" ] || [ -z "$new_series" ] || [ -z "$sb_asset_url" ]; then
         log_msg "ERROR: Could not parse latest SagerNet/sing-box release asset."
         core_status="parse-error"
         EXIT_ERR=1
@@ -399,6 +422,9 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
     elif [ "$new_major" != "$cur_major" ]; then
         log_msg "WARN: Major core update available ($cur_ver -> $new_ver); skipping auto-upgrade."
         core_status="major-skipped ($new_ver)"
+    elif [ "$new_series" != "$cur_series" ]; then
+        log_msg "WARN: Minor core update available ($cur_ver -> $new_ver; series $cur_series -> $new_series); skipping auto-upgrade."
+        core_status="minor-skipped ($new_ver)"
     elif [ "$CHECK_ONLY" -eq 1 ]; then
         log_msg "Core update available: $cur_ver -> $new_ver (check-only)."
         core_status="update-available ($new_ver)"
