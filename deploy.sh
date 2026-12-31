@@ -23,8 +23,13 @@ ln -sf /jffs/addons/sing-box-script/sbs-auto-update /opt/bin/sbs-auto-update
 /jffs/addons/sing-box-script/sbs regen-monitor
 chmod 755 /jffs/addons/sing-box-script/sbs-monitor
 [ -f /opt/root/sing-box/configs/sbs-conf ] && chmod 600 /opt/root/sing-box/configs/sbs-conf
-USED_CONF="$(awk -F'"' '/^USED_CONF=/{print $2; exit}' /opt/root/sing-box/configs/sbs-conf 2>/dev/null || true)"
-[ -n "$USED_CONF" ] || USED_CONF="config-1.json"
+USED_CONF="$(sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?USED_CONF=//p' /opt/root/sing-box/configs/sbs-conf 2>/dev/null | head -n 1 | sed 's/[[:space:]]*#.*$//' | tr -d "\"'\r" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+case "$USED_CONF" in
+    ""|*/*|*..*) USED_CONF="config-1.json" ;;
+esac
+for _c in /opt/root/sing-box/configs/config*.json; do
+    [ -f "$_c" ] && chmod 600 "$_c"
+done
 [ -f "/opt/root/sing-box/configs/$USED_CONF" ] && chmod 600 "/opt/root/sing-box/configs/$USED_CONF"
 [ -f /opt/root/sing-box/cache.db ] && chmod 640 /opt/root/sing-box/cache.db
 [ -f /opt/var/log/sbs-update.log ] && chmod 600 /opt/var/log/sbs-update.log

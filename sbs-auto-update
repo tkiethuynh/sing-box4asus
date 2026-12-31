@@ -90,13 +90,26 @@ if ! /usr/bin/flock -xn 9; then
 fi
 
 TMP="/tmp/sbs-auto-update.$$"
+CORE_SWAP_IN_PROGRESS=0
+ROLLBACK_IN_PROGRESS=0
 cleanup() {
+    if [ "${CORE_SWAP_IN_PROGRESS:-0}" -eq 1 ] || [ "${ROLLBACK_IN_PROGRESS:-0}" -eq 1 ]; then
+        if [ -f "$SB_BAK" ] && { [ "${ROLLBACK_IN_PROGRESS:-0}" -eq 1 ] || [ ! -f "$SB_BIN" ]; }; then
+            cp -p "$SB_BAK" "${SB_BIN}.new" 2>/dev/null && chmod 755 "${SB_BIN}.new" 2>/dev/null && mv -f "${SB_BIN}.new" "$SB_BIN" 2>/dev/null || true
+        fi
+        "$SBS_BIN" start </dev/null >/dev/null 2>&1 9>&- || true
+        if ! is_sb_running; then
+            "$SBS_BIN" agh-direct 1 </dev/null >/dev/null 2>&1 9>&- || true
+        fi
+    fi
     if [ ! -d "$UI_DIR" ] && [ -d "$UI_BAK" ]; then
         mv "$UI_BAK" "$UI_DIR" 2>/dev/null || true
     fi
     rm -rf "$TMP" "$UI_NEW" "${SB_BIN}.new" "${STATE_FILE}.tmp"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir -p "$TMP"
 
 [ -f "$SBS_CONF" ] && . "$SBS_CONF"
@@ -131,9 +144,62 @@ get_core_ver() {
     "$SB_BIN" version 2>/dev/null | awk '/^sing-box version/ {print $3; exit}'
 }
 
+is_sha256_hex() {
+    printf '%s' "$1" | grep -Eq '^[0-9a-fA-F]{64}$'
+}
+
+# Returns 0 if semver $1 > $2 (compares major.minor.patch numerically; strips leading v and -suffix).
+semver_gt() {
+    local _a _b
+    _a="${1#v}"; _a="${_a%%-*}"
+    _b="${2#v}"; _b="${_b%%-*}"
+    [ -n "$_a" ] && [ -n "$_b" ] || return 1
+    awk -v a="$_a" -v b="$_b" 'BEGIN {
+        na = split(a, xa, ".")
+        nb = split(b, xb, ".")
+        n = (na > nb ? na : nb)
+        for (i = 1; i <= n; i++) {
+            va = (xa[i] ~ /^[0-9]+$/ ? xa[i] + 0 : 0)
+            vb = (xb[i] ~ /^[0-9]+$/ ? xb[i] + 0 : 0)
+            if (va > vb) exit 0
+            if (va < vb) exit 1
+        }
+        exit 1
+    }'
+}
+
+check_upstream_proxy() {
+    local _proxy_tag _delay_resp
+    _proxy_tag="${API_HEALTH_PROXY:-}"
+    if [ -z "$_proxy_tag" ]; then
+        if [ -n "${API_SECRET:-}" ]; then
+            _proxy_tag=$(curl -fsS --max-time 5 -H "Authorization: Bearer ${API_SECRET}" \
+                "http://${API_HOST}:${API_PORT}/proxies/proxy" 2>/dev/null | jq -r '.all[]? | select(. != "direct")' 2>/dev/null | head -n 1 || true)
+        else
+            _proxy_tag=$(curl -fsS --max-time 5 \
+                "http://${API_HOST}:${API_PORT}/proxies/proxy" 2>/dev/null | jq -r '.all[]? | select(. != "direct")' 2>/dev/null | head -n 1 || true)
+        fi
+    fi
+    [ -n "$_proxy_tag" ] || _proxy_tag="oracle"
+    if [ -n "${API_SECRET:-}" ]; then
+        _delay_resp=$(curl -fsS --max-time 8 \
+            -H "Authorization: Bearer ${API_SECRET}" \
+            "http://${API_HOST}:${API_PORT}/proxies/${_proxy_tag}/delay?timeout=5000&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204" 2>/dev/null || true)
+    else
+        _delay_resp=$(curl -fsS --max-time 8 \
+            "http://${API_HOST}:${API_PORT}/proxies/${_proxy_tag}/delay?timeout=5000&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204" 2>/dev/null || true)
+    fi
+    if ! printf '%s' "$_delay_resp" | jq -e '.delay and (.delay | tonumber) > 0' >/dev/null 2>&1; then
+        log_msg "WARN: upstream proxy '$_proxy_tag' delay probe failed ($_delay_resp)."
+        return 1
+    fi
+    return 0
+}
+
 run_core_smoke_tests() {
     local _expect_ver="$1"
-    local _i=0 _ver_str _code _lan_ip _dom_file _dom_list _test_dom _ans _fakeip_ok _proxy_tag _delay_resp
+    local _require_upstream="${2:-1}"
+    local _i=0 _ver_str _code _lan_ip _dom_file _dom_list _test_dom _ans _fakeip_ok
     _lan_ip="$(nvram get lan_ipaddr 2>/dev/null)"
     [ -n "$_lan_ip" ] || _lan_ip="192.168.9.1"
     while [ "$_i" -lt 12 ]; do
@@ -163,7 +229,7 @@ run_core_smoke_tests() {
             "http://${API_HOST}:${API_PORT}/version" 2>/dev/null || echo "000")
     fi
     _ver_str=$(jq -r '.version // ""' "$TMP/ver.json" 2>/dev/null || true)
-    if [ "$_code" != "200" ] || ! printf '%s' "$_ver_str" | grep -Fq "$_expect_ver"; then
+    if [ "$_code" != "200" ] || { [ "$_ver_str" != "$_expect_ver" ] && ! printf '%s' "$_ver_str" | grep -Eq "(^|[^0-9.])${_expect_ver}($|[^0-9.])"; }; then
         log_msg "SMOKE FAIL: Clash API /version returned HTTP $_code (version='$_ver_str', expected '$_expect_ver')."
         return 1
     fi
@@ -191,7 +257,7 @@ run_core_smoke_tests() {
     _fakeip_ok=0
     for _test_dom in $_dom_list; do
         _ans=$(nslookup "$_test_dom" "$_lan_ip" 2>/dev/null || true)
-        if printf '%s' "$_ans" | grep -Eq '198\.(18|19)\.'; then
+        if printf '%s' "$_ans" | grep -Eq '(^|[^0-9.])198\.(18|19)\.'; then
             _fakeip_ok=1
             break
         fi
@@ -200,7 +266,7 @@ run_core_smoke_tests() {
         fi
         sleep 1
         _ans=$(nslookup "$_test_dom" "$_lan_ip" 2>/dev/null || true)
-        if printf '%s' "$_ans" | grep -Eq '198\.(18|19)\.'; then
+        if printf '%s' "$_ans" | grep -Eq '(^|[^0-9.])198\.(18|19)\.'; then
             _fakeip_ok=1
             break
         fi
@@ -209,28 +275,11 @@ run_core_smoke_tests() {
         log_msg "SMOKE FAIL: Fake-IP DNS check via $_lan_ip did not return 198.18.0.0/15 for any candidate domain ($_dom_list)."
         return 1
     fi
-    _proxy_tag="${API_HEALTH_PROXY:-}"
-    if [ -z "$_proxy_tag" ]; then
-        if [ -n "${API_SECRET:-}" ]; then
-            _proxy_tag=$(curl -fsS --max-time 5 -H "Authorization: Bearer ${API_SECRET}" \
-                "http://${API_HOST}:${API_PORT}/proxies/proxy" 2>/dev/null | jq -r '.all[]? | select(. != "direct")' 2>/dev/null | head -n 1 || true)
-        else
-            _proxy_tag=$(curl -fsS --max-time 5 \
-                "http://${API_HOST}:${API_PORT}/proxies/proxy" 2>/dev/null | jq -r '.all[]? | select(. != "direct")' 2>/dev/null | head -n 1 || true)
+    if [ "$_require_upstream" -eq 1 ]; then
+        if ! check_upstream_proxy; then
+            log_msg "SMOKE FAIL: upstream proxy delay probe failed."
+            return 1
         fi
-    fi
-    [ -n "$_proxy_tag" ] || _proxy_tag="oracle"
-    if [ -n "${API_SECRET:-}" ]; then
-        _delay_resp=$(curl -fsS --max-time 8 \
-            -H "Authorization: Bearer ${API_SECRET}" \
-            "http://${API_HOST}:${API_PORT}/proxies/${_proxy_tag}/delay?timeout=5000&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204" 2>/dev/null || true)
-    else
-        _delay_resp=$(curl -fsS --max-time 8 \
-            "http://${API_HOST}:${API_PORT}/proxies/${_proxy_tag}/delay?timeout=5000&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204" 2>/dev/null || true)
-    fi
-    if ! printf '%s' "$_delay_resp" | jq -e '.delay and (.delay | tonumber) > 0' >/dev/null 2>&1; then
-        log_msg "SMOKE FAIL: upstream proxy '$_proxy_tag' delay probe failed ($_delay_resp)."
-        return 1
     fi
     return 0
 }
@@ -269,6 +318,9 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
     elif [ "$new_ver" = "$cur_ver" ]; then
         log_msg "Core sing-box is up-to-date ($cur_ver)."
         core_status="up-to-date"
+    elif ! semver_gt "$new_ver" "$cur_ver"; then
+        log_msg "Core release $new_ver is not newer than installed $cur_ver; skipping downgrade."
+        core_status="up-to-date ($cur_ver)"
     elif [ "$new_major" != "$cur_major" ]; then
         log_msg "WARN: Major core update available ($cur_ver -> $new_ver); skipping auto-upgrade."
         core_status="major-skipped ($new_ver)"
@@ -283,15 +335,15 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
             EXIT_ERR=1
         else
             sum_ok=0
-            actual_sum=$(sha256sum "$TMP/sb.tar.gz" | awk '{print $1}')
+            actual_sum=$(sha256sum "$TMP/sb.tar.gz" 2>/dev/null | awk '{print $1}')
             case "$sb_asset_digest" in
                 sha256:*)
                     expected_sum="${sb_asset_digest#sha256:}"
-                    if [ "$expected_sum" = "$actual_sum" ]; then
+                    if is_sha256_hex "$expected_sum" && is_sha256_hex "$actual_sum" && [ "$expected_sum" = "$actual_sum" ]; then
                         log_msg "SHA256 verified via GitHub release digest."
                         sum_ok=1
                     else
-                        log_msg "ERROR: SHA256 digest mismatch for $sb_asset_name (expected $expected_sum, got $actual_sum)."
+                        log_msg "ERROR: SHA256 digest invalid or mismatch for $sb_asset_name (expected '${expected_sum:-none}', got '${actual_sum:-none}')."
                     fi
                     ;;
                 *)
@@ -304,11 +356,11 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
                                 expected_sum=$(awk -v f="$sb_asset_name" 'NF>=2 && ($2==f || $2==("*" f)) {print $1; exit}' "$TMP/sb.sum")
                                 ;;
                         esac
-                        if [ -n "$expected_sum" ] && [ "$expected_sum" = "$actual_sum" ]; then
+                        if is_sha256_hex "$expected_sum" && is_sha256_hex "$actual_sum" && [ "$expected_sum" = "$actual_sum" ]; then
                             log_msg "SHA256 verified via checksum asset."
                             sum_ok=1
                         else
-                            log_msg "ERROR: SHA256 verification failed for $sb_asset_name (expected '${expected_sum:-none}', got '$actual_sum')."
+                            log_msg "ERROR: SHA256 verification failed for $sb_asset_name (expected '${expected_sum:-none}', got '${actual_sum:-none}')."
                         fi
                     else
                         log_msg "ERROR: No SHA256 digest or checksum asset available for $sb_asset_name; failing closed."
@@ -349,8 +401,14 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
                     else
                         was_running=0
                         is_sb_running && was_running=1
+                        if [ "$was_running" -eq 1 ] && ! check_upstream_proxy; then
+                            rm -f "${SB_BIN}.new"
+                            log_msg "WARN: Upstream proxy unreachable pre-flight; deferring sing-box $cur_ver -> $new_ver upgrade."
+                            core_status="skipped (oracle-unreachable)"
+                        else
                         if [ "$was_running" -eq 1 ]; then
-                            "$SBS_BIN" shutdown >/dev/null 2>&1 || true
+                            CORE_SWAP_IN_PROGRESS=1
+                            "$SBS_BIN" shutdown </dev/null >/dev/null 2>&1 9>&- || true
                             _w=0
                             while is_sb_running && [ "$_w" -lt 10 ]; do
                                 sleep 1
@@ -361,28 +419,35 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
                             log_msg "ERROR: Failed to atomically swap sing-box binary to $new_ver."
                             core_status="swap-error ($new_ver)"
                             EXIT_ERR=1
-                            [ "$was_running" -eq 1 ] && "$SBS_BIN" start >/dev/null 2>&1 || true
+                            [ "$was_running" -eq 1 ] && "$SBS_BIN" start </dev/null >/dev/null 2>&1 9>&- || true
+                            CORE_SWAP_IN_PROGRESS=0
                         elif [ "$was_running" -eq 1 ]; then
-                            "$SBS_BIN" start >/dev/null 2>&1 || true
-                            if run_core_smoke_tests "$new_ver"; then
+                            "$SBS_BIN" start </dev/null >/dev/null 2>&1 9>&- || true
+                            CORE_SWAP_IN_PROGRESS=0
+                            if run_core_smoke_tests "$new_ver" 1; then
                                 log_msg "Updated core sing-box: $cur_ver -> $new_ver (smoke tests passed)."
                                 core_version="$new_ver"
                                 core_status="updated ($cur_ver -> $new_ver)"
                             else
                                 log_msg "ERROR: Smoke tests failed for $new_ver; rolling back to $cur_ver."
-                                "$SBS_BIN" shutdown >/dev/null 2>&1 || true
+                                ROLLBACK_IN_PROGRESS=1
+                                CORE_SWAP_IN_PROGRESS=1
+                                "$SBS_BIN" shutdown </dev/null >/dev/null 2>&1 9>&- || true
                                 _w=0
                                 while is_sb_running && [ "$_w" -lt 10 ]; do
                                     sleep 1
                                     _w=$((_w + 1))
                                 done
                                 if cp -p "$SB_BAK" "${SB_BIN}.new" && chmod 755 "${SB_BIN}.new" && mv -f "${SB_BIN}.new" "$SB_BIN"; then
-                                    "$SBS_BIN" start >/dev/null 2>&1 || true
+                                    ROLLBACK_IN_PROGRESS=0
+                                    "$SBS_BIN" start </dev/null >/dev/null 2>&1 9>&- || true
                                 fi
-                                if ! run_core_smoke_tests "$cur_ver"; then
+                                ROLLBACK_IN_PROGRESS=0
+                                CORE_SWAP_IN_PROGRESS=0
+                                if ! run_core_smoke_tests "$cur_ver" 0; then
                                     log_msg "CRITICAL: Rollback smoke tests ALSO failed for $cur_ver; shutting down TPROXY and forcing AdGuard Home to direct DNS."
-                                    "$SBS_BIN" shutdown >/dev/null 2>&1 || true
-                                    "$SBS_BIN" agh-direct 1 >/dev/null 2>&1 || true
+                                    "$SBS_BIN" shutdown </dev/null >/dev/null 2>&1 9>&- || true
+                                    "$SBS_BIN" agh-direct 1 </dev/null >/dev/null 2>&1 9>&- || true
                                 fi
                                 core_version="$cur_ver"
                                 core_status="rolled-back ($new_ver -> $cur_ver)"
@@ -392,6 +457,7 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
                             log_msg "Updated core sing-box (stopped): $cur_ver -> $new_ver."
                             core_version="$new_ver"
                             core_status="updated ($cur_ver -> $new_ver)"
+                        fi
                         fi
                     fi
                 fi
@@ -411,15 +477,22 @@ ui_status="unknown"
 if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
     "https://api.github.com/repos/Zephyruso/zashboard/releases/latest" -o "$TMP/ui_rel.json"; then
     new_ui=$(jq -r '.tag_name // ""' "$TMP/ui_rel.json")
+    ui_pre=$(jq -r '.prerelease // false' "$TMP/ui_rel.json")
     ui_asset_url=$(jq -r '.assets[]? | select(.name == "dist-no-fonts.zip") | .browser_download_url' "$TMP/ui_rel.json" | head -n 1)
     ui_asset_digest=$(jq -r '.assets[]? | select(.name == "dist-no-fonts.zip") | .digest // ""' "$TMP/ui_rel.json" | head -n 1)
     if [ -z "$new_ui" ] || [ -z "$ui_asset_url" ]; then
         log_msg "ERROR: Could not parse latest Zephyruso/zashboard release asset."
         ui_status="parse-error"
         EXIT_ERR=1
+    elif [ "$ui_pre" = "true" ]; then
+        log_msg "UI latest release $new_ui is prerelease; skipping."
+        ui_status="up-to-date (${prev_ui:-unknown})"
     elif [ "$new_ui" = "$prev_ui" ] && [ -f "$UI_DIR/index.html" ]; then
         log_msg "UI zashboard is up-to-date ($new_ui)."
         ui_status="up-to-date"
+    elif [ -n "$prev_ui" ] && [ -f "$UI_DIR/index.html" ] && ! semver_gt "$new_ui" "$prev_ui"; then
+        log_msg "UI release $new_ui is not newer than installed $prev_ui; skipping downgrade."
+        ui_status="up-to-date ($prev_ui)"
     elif [ "$CHECK_ONLY" -eq 1 ]; then
         log_msg "UI update available: ${prev_ui:-unknown} -> $new_ui (check-only)."
         ui_status="update-available ($new_ui)"
@@ -431,15 +504,15 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
             EXIT_ERR=1
         else
             ui_sum_ok=0
-            ui_actual_sum=$(sha256sum "$TMP/ui.zip" | awk '{print $1}')
+            ui_actual_sum=$(sha256sum "$TMP/ui.zip" 2>/dev/null | awk '{print $1}')
             case "$ui_asset_digest" in
                 sha256:*)
                     ui_expected_sum="${ui_asset_digest#sha256:}"
-                    if [ "$ui_expected_sum" = "$ui_actual_sum" ]; then
+                    if is_sha256_hex "$ui_expected_sum" && is_sha256_hex "$ui_actual_sum" && [ "$ui_expected_sum" = "$ui_actual_sum" ]; then
                         log_msg "SHA256 verified for zashboard $new_ui via GitHub release digest."
                         ui_sum_ok=1
                     else
-                        log_msg "ERROR: SHA256 digest mismatch for zashboard $new_ui (expected $ui_expected_sum, got $ui_actual_sum)."
+                        log_msg "ERROR: SHA256 digest invalid or mismatch for zashboard $new_ui (expected '${ui_expected_sum:-none}', got '${ui_actual_sum:-none}')."
                     fi
                     ;;
                 *)
@@ -458,13 +531,14 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
                 ui_status="extract-error ($new_ui)"
                 EXIT_ERR=1
             else
+                _cp_ok=0
                 if [ -f "$TMP/ui_ext/index.html" ]; then
-                    cp -r "$TMP/ui_ext/"* "$UI_NEW/"
+                    cp -r "$TMP/ui_ext/." "$UI_NEW/" && _cp_ok=1
                 elif [ -f "$TMP/ui_ext/dist/index.html" ]; then
-                    cp -r "$TMP/ui_ext/dist/"* "$UI_NEW/"
+                    cp -r "$TMP/ui_ext/dist/." "$UI_NEW/" && _cp_ok=1
                 fi
-                if [ ! -f "$UI_NEW/index.html" ]; then
-                    log_msg "ERROR: index.html missing in extracted zashboard archive."
+                if [ "$_cp_ok" -ne 1 ] || [ ! -f "$UI_NEW/index.html" ]; then
+                    log_msg "ERROR: Failed to copy extracted zashboard archive or index.html missing."
                     ui_status="invalid-archive ($new_ui)"
                     EXIT_ERR=1
                 else
