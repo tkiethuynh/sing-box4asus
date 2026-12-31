@@ -8,6 +8,8 @@
 #   sbs-auto-update                  # Check & apply updates
 #   sbs-auto-update --check          # Dry-run check only
 #   sbs-auto-update --install-cron   # Register weekly cru job (Sun 04:30) and services-start persistence
+export PATH="/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+umask 022
 
 SBS_BIN="/jffs/addons/sing-box-script/sbs"
 SBS_CONF="/opt/root/sing-box/configs/sbs-conf"
@@ -16,6 +18,7 @@ SB_BIN="$SB_DIR/sing-box"
 SB_BAK="$SB_DIR/sing-box.bak"
 UI_DIR="$SB_DIR/ui"
 UI_BAK="$SB_DIR/ui.bak"
+UI_NEW="$SB_DIR/ui.new"
 STATE_FILE="$SB_DIR/update-state.json"
 LOG_FILE="/opt/var/log/sbs-update.log"
 LOCK_FILE="/var/lock/sbs-auto-update.lock"
@@ -44,7 +47,7 @@ log_msg() {
             mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
         fi
     fi
-    printf '[%s] %s\n' "$_ts" "$1" >> "$LOG_FILE" 2>/dev/null || true
+    ( umask 077; printf '[%s] %s\n' "$_ts" "$1" >> "$LOG_FILE" 2>/dev/null || true; chmod 600 "$LOG_FILE" 2>/dev/null || true )
     printf '[%s] %s\n' "$_ts" "$1"
     logger -t "sbs-auto-update" "$1" 2>/dev/null || true
 }
@@ -62,7 +65,8 @@ install_cron() {
     if ! grep -Fq "# sbs-auto-update" "$SERVICES_START"; then
         echo "$_line" >> "$SERVICES_START"
     else
-        sed -i "s|^.*# sbs-auto-update$|$_line|" "$SERVICES_START"
+        awk -v newline="$_line" '/# sbs-auto-update$/ {print newline; next} {print}' "$SERVICES_START" > "${SERVICES_START}.tmp" && \
+            chmod 755 "${SERVICES_START}.tmp" && mv -f "${SERVICES_START}.tmp" "$SERVICES_START"
     fi
     log_msg "Installed cron job: $CRON_ID ($CRON_SPEC $CRON_CMD)"
 }
@@ -78,21 +82,29 @@ if [ ! -d "$SB_DIR" ]; then
 fi
 
 mkdir -p /var/lock 2>/dev/null || true
+( umask 077; touch "$LOCK_FILE"; chmod 600 "$LOCK_FILE" ) 2>/dev/null || true
 exec 9>"$LOCK_FILE"
-if ! /usr/bin/flock -n 9; then
+if ! /usr/bin/flock -xn 9; then
     log_msg "Another sbs-auto-update instance is already running; exiting."
     exit 0
 fi
 
 TMP="/tmp/sbs-auto-update.$$"
 cleanup() {
-    rm -rf "$TMP"
+    if [ ! -d "$UI_DIR" ] && [ -d "$UI_BAK" ]; then
+        mv "$UI_BAK" "$UI_DIR" 2>/dev/null || true
+    fi
+    rm -rf "$TMP" "$UI_NEW" "${SB_BIN}.new" "${STATE_FILE}.tmp"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 mkdir -p "$TMP"
 
 [ -f "$SBS_CONF" ] && . "$SBS_CONF"
 CFG_FILE="$SB_DIR/configs/${USED_CONF:-config-1.json}"
+API_HOST="${API_LISTEN%:*}"
+case "$API_HOST" in
+    ""|"0.0.0.0"|"::"|"[::]") API_HOST="127.0.0.1" ;;
+esac
 API_PORT="${API_LISTEN##*:}"
 [ -n "$API_PORT" ] || API_PORT="9090"
 DNS_PORT="${AGH_DNS_PORT:-5354}"
@@ -121,13 +133,13 @@ get_core_ver() {
 
 run_core_smoke_tests() {
     local _expect_ver="$1"
-    local _i=0 _resp _code _lan_ip _test_dom _delay_resp
+    local _i=0 _ver_str _code _lan_ip _dom_file _dom_list _test_dom _ans _fakeip_ok _proxy_tag _delay_resp
     _lan_ip="$(nvram get lan_ipaddr 2>/dev/null)"
     [ -n "$_lan_ip" ] || _lan_ip="192.168.9.1"
     while [ "$_i" -lt 12 ]; do
         if is_sb_running && \
-           netstat -lntu 2>/dev/null | grep -q ":${DNS_PORT} " && \
-           netstat -lntu 2>/dev/null | grep -q ":${TP_PORT} "; then
+           netstat -lntu 2>/dev/null | grep -Eq ":${DNS_PORT}[[:space:]]" && \
+           netstat -lntu 2>/dev/null | grep -Eq ":${TP_PORT}[[:space:]]"; then
             break
         fi
         sleep 1
@@ -137,17 +149,22 @@ run_core_smoke_tests() {
         log_msg "SMOKE FAIL: sing-box process not running."
         return 1
     fi
-    if ! netstat -lntu 2>/dev/null | grep -q ":${DNS_PORT} " || \
-       ! netstat -lntu 2>/dev/null | grep -q ":${TP_PORT} "; then
+    if ! netstat -lntu 2>/dev/null | grep -Eq ":${DNS_PORT}[[:space:]]" || \
+       ! netstat -lntu 2>/dev/null | grep -Eq ":${TP_PORT}[[:space:]]"; then
         log_msg "SMOKE FAIL: expected listeners :$DNS_PORT / :$TP_PORT missing."
         return 1
     fi
-    _code=$(curl -sS -o "$TMP/ver.json" -w '%{http_code}' --max-time 5 \
-        -H "Authorization: Bearer ${API_SECRET:-}" \
-        "http://127.0.0.1:${API_PORT}/version" 2>/dev/null || echo "000")
-    _resp=$(cat "$TMP/ver.json" 2>/dev/null || true)
-    if [ "$_code" != "200" ] || ! printf '%s' "$_resp" | grep -q "$_expect_ver"; then
-        log_msg "SMOKE FAIL: Clash API /version returned HTTP $_code ($_resp)."
+    if [ -n "${API_SECRET:-}" ]; then
+        _code=$(curl -sS -o "$TMP/ver.json" -w '%{http_code}' --max-time 5 \
+            -H "Authorization: Bearer ${API_SECRET}" \
+            "http://${API_HOST}:${API_PORT}/version" 2>/dev/null || echo "000")
+    else
+        _code=$(curl -sS -o "$TMP/ver.json" -w '%{http_code}' --max-time 5 \
+            "http://${API_HOST}:${API_PORT}/version" 2>/dev/null || echo "000")
+    fi
+    _ver_str=$(jq -r '.version // ""' "$TMP/ver.json" 2>/dev/null || true)
+    if [ "$_code" != "200" ] || ! printf '%s' "$_ver_str" | grep -Fq "$_expect_ver"; then
+        log_msg "SMOKE FAIL: Clash API /version returned HTTP $_code (version='$_ver_str', expected '$_expect_ver')."
         return 1
     fi
     if ! nslookup cloudflare.com "$_lan_ip" >/dev/null 2>&1; then
@@ -157,23 +174,62 @@ run_core_smoke_tests() {
             return 1
         fi
     fi
-    _test_dom="medium.com"
-    if [ -f "${DOMAINS_FILE:-/jffs/addons/sing-box-script/domains.txt}" ]; then
-        _first_dom=$(sed 's/#.*//; s/[[:space:]]//g' "${DOMAINS_FILE:-/jffs/addons/sing-box-script/domains.txt}" | awk 'NF {print; exit}')
-        [ -n "$_first_dom" ] && _test_dom="$_first_dom"
+    _dom_file="${DOMAINS_FILE:-/jffs/addons/sing-box-script/domains.txt}"
+    _dom_list=""
+    if [ -f "$_dom_file" ]; then
+        _cleaned=$(sed 's/#.*//; s/[[:space:]]//g' "$_dom_file" | awk 'NF { d=tolower($0); sub(/^\.+/, "", d); print d }')
+        for _pref in bbc.com medium.com; do
+            if printf '%s\n' "$_cleaned" | grep -Fxq "$_pref"; then
+                _dom_list="$_dom_list $_pref"
+            fi
+        done
+        for _d in $(printf '%s\n' "$_cleaned" | head -n 5); do
+            _dom_list="$_dom_list $_d"
+        done
     fi
-    if ! nslookup "$_test_dom" "$_lan_ip" 2>/dev/null | grep -Eq '198\.(18|19)\.'; then
-        sleep 2
-        if ! nslookup "$_test_dom" "$_lan_ip" 2>/dev/null | grep -Eq '198\.(18|19)\.'; then
-            log_msg "SMOKE FAIL: Fake-IP DNS check for $_test_dom via $_lan_ip did not return 198.18.0.0/15."
-            return 1
+    [ -n "$_dom_list" ] || _dom_list="medium.com bbc.com"
+    _fakeip_ok=0
+    for _test_dom in $_dom_list; do
+        _ans=$(nslookup "$_test_dom" "$_lan_ip" 2>/dev/null || true)
+        if printf '%s' "$_ans" | grep -Eq '198\.(18|19)\.'; then
+            _fakeip_ok=1
+            break
+        fi
+        if printf '%s' "$_ans" | grep -q '0\.0\.0\.0'; then
+            continue
+        fi
+        sleep 1
+        _ans=$(nslookup "$_test_dom" "$_lan_ip" 2>/dev/null || true)
+        if printf '%s' "$_ans" | grep -Eq '198\.(18|19)\.'; then
+            _fakeip_ok=1
+            break
+        fi
+    done
+    if [ "$_fakeip_ok" -ne 1 ]; then
+        log_msg "SMOKE FAIL: Fake-IP DNS check via $_lan_ip did not return 198.18.0.0/15 for any candidate domain ($_dom_list)."
+        return 1
+    fi
+    _proxy_tag="${API_HEALTH_PROXY:-}"
+    if [ -z "$_proxy_tag" ]; then
+        if [ -n "${API_SECRET:-}" ]; then
+            _proxy_tag=$(curl -fsS --max-time 5 -H "Authorization: Bearer ${API_SECRET}" \
+                "http://${API_HOST}:${API_PORT}/proxies/proxy" 2>/dev/null | jq -r '.all[]? | select(. != "direct")' 2>/dev/null | head -n 1 || true)
+        else
+            _proxy_tag=$(curl -fsS --max-time 5 \
+                "http://${API_HOST}:${API_PORT}/proxies/proxy" 2>/dev/null | jq -r '.all[]? | select(. != "direct")' 2>/dev/null | head -n 1 || true)
         fi
     fi
-    _delay_resp=$(curl -fsS --max-time 8 \
-        -H "Authorization: Bearer ${API_SECRET:-}" \
-        "http://127.0.0.1:${API_PORT}/proxies/oracle/delay?timeout=5000&url=http://cp.cloudflare.com/generate_204" 2>/dev/null || true)
+    [ -n "$_proxy_tag" ] || _proxy_tag="oracle"
+    if [ -n "${API_SECRET:-}" ]; then
+        _delay_resp=$(curl -fsS --max-time 8 \
+            -H "Authorization: Bearer ${API_SECRET}" \
+            "http://${API_HOST}:${API_PORT}/proxies/${_proxy_tag}/delay?timeout=5000&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204" 2>/dev/null || true)
+    else
+        _delay_resp=$(curl -fsS --max-time 8 \
+            "http://${API_HOST}:${API_PORT}/proxies/${_proxy_tag}/delay?timeout=5000&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204" 2>/dev/null || true)
+    fi
     if ! printf '%s' "$_delay_resp" | jq -e '.delay and (.delay | tonumber) > 0' >/dev/null 2>&1; then
-        log_msg "SMOKE FAIL: oracle upstream delay probe failed ($_delay_resp)."
+        log_msg "SMOKE FAIL: upstream proxy '$_proxy_tag' delay probe failed ($_delay_resp)."
         return 1
     fi
     return 0
@@ -199,7 +255,11 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
     sb_asset_digest=$(jq -r '.assets[]? | select(.name | endswith("linux-arm64-musl.tar.gz")) | .digest // ""' "$TMP/sb_rel.json" | head -n 1)
     sb_sum_url=$(jq -r '.assets[]? | select(.name == "checksums.txt" or (.name | endswith("linux-arm64-musl.tar.gz.sha256"))) | .browser_download_url' "$TMP/sb_rel.json" | head -n 1)
 
-    if [ -z "$new_ver" ] || [ -z "$sb_asset_url" ]; then
+    if [ -z "$cur_ver" ] || [ -z "$cur_major" ]; then
+        log_msg "ERROR: Could not determine current sing-box version; skipping auto-upgrade."
+        core_status="version-unknown"
+        EXIT_ERR=1
+    elif [ -z "$new_ver" ] || [ -z "$sb_asset_url" ]; then
         log_msg "ERROR: Could not parse latest SagerNet/sing-box release asset."
         core_status="parse-error"
         EXIT_ERR=1
@@ -209,7 +269,7 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
     elif [ "$new_ver" = "$cur_ver" ]; then
         log_msg "Core sing-box is up-to-date ($cur_ver)."
         core_status="up-to-date"
-    elif [ -n "$cur_major" ] && [ "$new_major" != "$cur_major" ]; then
+    elif [ "$new_major" != "$cur_major" ]; then
         log_msg "WARN: Major core update available ($cur_ver -> $new_ver); skipping auto-upgrade."
         core_status="major-skipped ($new_ver)"
     elif [ "$CHECK_ONLY" -eq 1 ]; then
@@ -222,40 +282,49 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
             core_status="download-error ($new_ver)"
             EXIT_ERR=1
         else
-            sum_ok=1
+            sum_ok=0
             actual_sum=$(sha256sum "$TMP/sb.tar.gz" | awk '{print $1}')
             case "$sb_asset_digest" in
                 sha256:*)
                     expected_sum="${sb_asset_digest#sha256:}"
-                    if [ "$expected_sum" != "$actual_sum" ]; then
-                        log_msg "ERROR: SHA256 digest mismatch for $sb_asset_name (expected $expected_sum, got $actual_sum)."
-                        sum_ok=0
-                    else
+                    if [ "$expected_sum" = "$actual_sum" ]; then
                         log_msg "SHA256 verified via GitHub release digest."
+                        sum_ok=1
+                    else
+                        log_msg "ERROR: SHA256 digest mismatch for $sb_asset_name (expected $expected_sum, got $actual_sum)."
                     fi
                     ;;
                 *)
                     if [ -n "$sb_sum_url" ] && curl -fsSL --max-time 20 "$sb_sum_url" -o "$TMP/sb.sum"; then
-                        expected_sum=$(awk -v f="$sb_asset_name" 'NF>=2 && $2==f {print $1; exit} NF==1 {print $1; exit}' "$TMP/sb.sum")
-                        if [ -n "$expected_sum" ] && [ "$expected_sum" != "$actual_sum" ]; then
-                            log_msg "ERROR: SHA256 mismatch for $sb_asset_name (expected $expected_sum, got $actual_sum)."
-                            sum_ok=0
-                        elif [ -n "$expected_sum" ]; then
+                        case "$sb_sum_url" in
+                            *.sha256)
+                                expected_sum=$(awk 'NF>=1 {print $1; exit}' "$TMP/sb.sum")
+                                ;;
+                            *)
+                                expected_sum=$(awk -v f="$sb_asset_name" 'NF>=2 && ($2==f || $2==("*" f)) {print $1; exit}' "$TMP/sb.sum")
+                                ;;
+                        esac
+                        if [ -n "$expected_sum" ] && [ "$expected_sum" = "$actual_sum" ]; then
                             log_msg "SHA256 verified via checksum asset."
+                            sum_ok=1
                         else
-                            log_msg "WARN: No matching SHA256 entry found for $sb_asset_name."
+                            log_msg "ERROR: SHA256 verification failed for $sb_asset_name (expected '${expected_sum:-none}', got '$actual_sum')."
                         fi
                     else
-                        log_msg "WARN: No SHA256 digest available for $sb_asset_name."
+                        log_msg "ERROR: No SHA256 digest or checksum asset available for $sb_asset_name; failing closed."
                     fi
                     ;;
             esac
-            if [ "$sum_ok" -eq 0 ]; then
+            if [ "$sum_ok" -ne 1 ]; then
                 core_status="checksum-error ($new_ver)"
                 EXIT_ERR=1
             else
                 mkdir -p "$TMP/sb"
-                tar -xzf "$TMP/sb.tar.gz" -C "$TMP/sb"
+                if ! tar -xzf "$TMP/sb.tar.gz" -C "$TMP/sb"; then
+                    log_msg "ERROR: Failed to extract $sb_asset_name."
+                    core_status="extract-error ($new_ver)"
+                    EXIT_ERR=1
+                else
                 NEW_BIN="$(find "$TMP/sb" -name sing-box -exec test -f {} \; -print | head -n 1)"
                 if [ -z "$NEW_BIN" ] || [ ! -f "$NEW_BIN" ]; then
                     log_msg "ERROR: sing-box binary not found inside archive."
@@ -272,20 +341,28 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
                         log_msg "ERROR: sing-box $new_ver failed config check against $CFG_FILE; keeping $cur_ver."
                         core_status="config-check-failed ($new_ver)"
                         EXIT_ERR=1
+                    elif ! cp -p "$SB_BIN" "$SB_BAK" || ! cp "$NEW_BIN" "${SB_BIN}.new" || ! chmod 755 "${SB_BIN}.new"; then
+                        rm -f "${SB_BIN}.new"
+                        log_msg "ERROR: Failed to stage sing-box $new_ver or back up $cur_ver."
+                        core_status="stage-error ($new_ver)"
+                        EXIT_ERR=1
                     else
                         was_running=0
                         is_sb_running && was_running=1
-                        cp -p "$SB_BIN" "$SB_BAK"
                         if [ "$was_running" -eq 1 ]; then
                             "$SBS_BIN" shutdown >/dev/null 2>&1 || true
                             _w=0
-                            while is_sb_running && [ "$_w" -lt 5 ]; do
+                            while is_sb_running && [ "$_w" -lt 10 ]; do
                                 sleep 1
                                 _w=$((_w + 1))
                             done
                         fi
-                        cp "$NEW_BIN" "$SB_BIN" && chmod 755 "$SB_BIN"
-                        if [ "$was_running" -eq 1 ]; then
+                        if ! mv -f "${SB_BIN}.new" "$SB_BIN"; then
+                            log_msg "ERROR: Failed to atomically swap sing-box binary to $new_ver."
+                            core_status="swap-error ($new_ver)"
+                            EXIT_ERR=1
+                            [ "$was_running" -eq 1 ] && "$SBS_BIN" start >/dev/null 2>&1 || true
+                        elif [ "$was_running" -eq 1 ]; then
                             "$SBS_BIN" start >/dev/null 2>&1 || true
                             if run_core_smoke_tests "$new_ver"; then
                                 log_msg "Updated core sing-box: $cur_ver -> $new_ver (smoke tests passed)."
@@ -294,11 +371,17 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
                             else
                                 log_msg "ERROR: Smoke tests failed for $new_ver; rolling back to $cur_ver."
                                 "$SBS_BIN" shutdown >/dev/null 2>&1 || true
-                                sleep 1
-                                cp -p "$SB_BAK" "$SB_BIN" && chmod 755 "$SB_BIN"
-                                "$SBS_BIN" start >/dev/null 2>&1 || true
+                                _w=0
+                                while is_sb_running && [ "$_w" -lt 10 ]; do
+                                    sleep 1
+                                    _w=$((_w + 1))
+                                done
+                                if cp -p "$SB_BAK" "${SB_BIN}.new" && chmod 755 "${SB_BIN}.new" && mv -f "${SB_BIN}.new" "$SB_BIN"; then
+                                    "$SBS_BIN" start >/dev/null 2>&1 || true
+                                fi
                                 if ! run_core_smoke_tests "$cur_ver"; then
-                                    log_msg "CRITICAL: Rollback smoke tests ALSO failed for $cur_ver; forcing AdGuard Home to direct DNS."
+                                    log_msg "CRITICAL: Rollback smoke tests ALSO failed for $cur_ver; shutting down TPROXY and forcing AdGuard Home to direct DNS."
+                                    "$SBS_BIN" shutdown >/dev/null 2>&1 || true
                                     "$SBS_BIN" agh-direct 1 >/dev/null 2>&1 || true
                                 fi
                                 core_version="$cur_ver"
@@ -311,6 +394,7 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
                             core_status="updated ($cur_ver -> $new_ver)"
                         fi
                     fi
+                fi
                 fi
             fi
         fi
@@ -328,6 +412,7 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
     "https://api.github.com/repos/Zephyruso/zashboard/releases/latest" -o "$TMP/ui_rel.json"; then
     new_ui=$(jq -r '.tag_name // ""' "$TMP/ui_rel.json")
     ui_asset_url=$(jq -r '.assets[]? | select(.name == "dist-no-fonts.zip") | .browser_download_url' "$TMP/ui_rel.json" | head -n 1)
+    ui_asset_digest=$(jq -r '.assets[]? | select(.name == "dist-no-fonts.zip") | .digest // ""' "$TMP/ui_rel.json" | head -n 1)
     if [ -z "$new_ui" ] || [ -z "$ui_asset_url" ]; then
         log_msg "ERROR: Could not parse latest Zephyruso/zashboard release asset."
         ui_status="parse-error"
@@ -345,29 +430,55 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
             ui_status="download-error ($new_ui)"
             EXIT_ERR=1
         else
-            mkdir -p "$TMP/ui_ext" "$TMP/ui_new"
+            ui_sum_ok=0
+            ui_actual_sum=$(sha256sum "$TMP/ui.zip" | awk '{print $1}')
+            case "$ui_asset_digest" in
+                sha256:*)
+                    ui_expected_sum="${ui_asset_digest#sha256:}"
+                    if [ "$ui_expected_sum" = "$ui_actual_sum" ]; then
+                        log_msg "SHA256 verified for zashboard $new_ui via GitHub release digest."
+                        ui_sum_ok=1
+                    else
+                        log_msg "ERROR: SHA256 digest mismatch for zashboard $new_ui (expected $ui_expected_sum, got $ui_actual_sum)."
+                    fi
+                    ;;
+                *)
+                    log_msg "ERROR: No SHA256 digest available for zashboard $new_ui; failing closed."
+                    ;;
+            esac
+            if [ "$ui_sum_ok" -ne 1 ]; then
+                ui_status="checksum-error ($new_ui)"
+                EXIT_ERR=1
+            else
+            mkdir -p "$TMP/ui_ext"
+            rm -rf "$UI_NEW"
+            mkdir -p "$UI_NEW"
             if ! unzip -q -o "$TMP/ui.zip" -d "$TMP/ui_ext"; then
                 log_msg "ERROR: Failed to unzip zashboard archive."
                 ui_status="extract-error ($new_ui)"
                 EXIT_ERR=1
             else
                 if [ -f "$TMP/ui_ext/index.html" ]; then
-                    cp -r "$TMP/ui_ext/"* "$TMP/ui_new/"
+                    cp -r "$TMP/ui_ext/"* "$UI_NEW/"
                 elif [ -f "$TMP/ui_ext/dist/index.html" ]; then
-                    cp -r "$TMP/ui_ext/dist/"* "$TMP/ui_new/"
+                    cp -r "$TMP/ui_ext/dist/"* "$UI_NEW/"
                 fi
-                if [ ! -f "$TMP/ui_new/index.html" ]; then
+                if [ ! -f "$UI_NEW/index.html" ]; then
                     log_msg "ERROR: index.html missing in extracted zashboard archive."
                     ui_status="invalid-archive ($new_ui)"
                     EXIT_ERR=1
                 else
+                    chmod -R a+rX "$UI_NEW"
+                    chmod -R go-w "$UI_NEW"
                     rm -rf "$UI_BAK"
-                    [ -d "$UI_DIR" ] && cp -r "$UI_DIR" "$UI_BAK"
-                    rm -rf "$UI_DIR"
-                    mv "$TMP/ui_new" "$UI_DIR"
-                    chmod -R a+rX "$UI_DIR"
-                    if is_sb_running; then
-                        _ui_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${API_PORT}/ui/" 2>/dev/null || echo "000")
+                    [ -d "$UI_DIR" ] && mv "$UI_DIR" "$UI_BAK"
+                    if ! mv "$UI_NEW" "$UI_DIR"; then
+                        [ -d "$UI_BAK" ] && mv "$UI_BAK" "$UI_DIR"
+                        log_msg "ERROR: Failed to swap zashboard UI into place; restored backup."
+                        ui_status="swap-error ($new_ui)"
+                        EXIT_ERR=1
+                    elif is_sb_running; then
+                        _ui_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://${API_HOST}:${API_PORT}/ui/" 2>/dev/null || echo "000")
                         if [ "$_ui_code" != "200" ]; then
                             log_msg "ERROR: /ui/ check returned HTTP $_ui_code; rolling back zashboard."
                             if [ -d "$UI_BAK" ]; then
@@ -387,6 +498,7 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
                         log_msg "Updated zashboard UI (stopped): ${prev_ui:-initial} -> $new_ui."
                     fi
                 fi
+            fi
             fi
         fi
     fi
@@ -422,31 +534,34 @@ else
     log_msg "WARN: Failed to check upstream Dr4tez/sing-box4asus commits."
 fi
 
-# 4. Persist state JSON atomically
-last_run="$(date '+%Y-%m-%d %H:%M:%S')"
-jq -n \
-    --arg last_run "$last_run" \
-    --arg core_version "$core_version" \
-    --arg core_status "$core_status" \
-    --arg ui_version "$ui_version" \
-    --arg ui_status "$ui_status" \
-    --arg up_base "$UPSTREAM_BASE_SHA" \
-    --arg up_sha "$up_sha" \
-    --arg up_date "$up_date" \
-    --arg up_msg "$up_msg" \
-    --argjson up_avail "$up_avail" \
-    '{
-        last_run: $last_run,
-        core_version: $core_version,
-        core_status: $core_status,
-        ui_version: $ui_version,
-        ui_status: $ui_status,
-        upstream_base_sha: $up_base,
-        upstream_latest_sha: $up_sha,
-        upstream_latest_date: $up_date,
-        upstream_latest_msg: $up_msg,
-        upstream_update_available: $up_avail
-    }' > "${STATE_FILE}.tmp" && mv "${STATE_FILE}.tmp" "$STATE_FILE" && chmod 644 "$STATE_FILE"
+# 4. Persist state JSON atomically (skip during --check dry-run)
+if [ "$CHECK_ONLY" -eq 0 ]; then
+    [ "$up_avail" = "true" ] || up_avail="false"
+    last_run="$(date '+%Y-%m-%d %H:%M:%S')"
+    jq -n \
+        --arg last_run "$last_run" \
+        --arg core_version "$core_version" \
+        --arg core_status "$core_status" \
+        --arg ui_version "$ui_version" \
+        --arg ui_status "$ui_status" \
+        --arg up_base "$UPSTREAM_BASE_SHA" \
+        --arg up_sha "$up_sha" \
+        --arg up_date "$up_date" \
+        --arg up_msg "$up_msg" \
+        --argjson up_avail "$up_avail" \
+        '{
+            last_run: $last_run,
+            core_version: $core_version,
+            core_status: $core_status,
+            ui_version: $ui_version,
+            ui_status: $ui_status,
+            upstream_base_sha: $up_base,
+            upstream_latest_sha: $up_sha,
+            upstream_latest_date: $up_date,
+            upstream_latest_msg: $up_msg,
+            upstream_update_available: $up_avail
+        }' > "${STATE_FILE}.tmp" && mv "${STATE_FILE}.tmp" "$STATE_FILE" && chmod 644 "$STATE_FILE"
+fi
 
 log_msg "Finished sbs-auto-update (exit=$EXIT_ERR)."
 exit "$EXIT_ERR"
