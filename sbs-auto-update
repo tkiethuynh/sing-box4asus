@@ -121,7 +121,9 @@ get_core_ver() {
 
 run_core_smoke_tests() {
     local _expect_ver="$1"
-    local _i=0 _resp _code
+    local _i=0 _resp _code _lan_ip _test_dom _delay_resp
+    _lan_ip="$(nvram get lan_ipaddr 2>/dev/null)"
+    [ -n "$_lan_ip" ] || _lan_ip="192.168.9.1"
     while [ "$_i" -lt 12 ]; do
         if is_sb_running && \
            netstat -lntu 2>/dev/null | grep -q ":${DNS_PORT} " && \
@@ -148,12 +150,31 @@ run_core_smoke_tests() {
         log_msg "SMOKE FAIL: Clash API /version returned HTTP $_code ($_resp)."
         return 1
     fi
-    if ! nslookup cloudflare.com 192.168.9.1 >/dev/null 2>&1; then
+    if ! nslookup cloudflare.com "$_lan_ip" >/dev/null 2>&1; then
         sleep 2
-        if ! nslookup cloudflare.com 192.168.9.1 >/dev/null 2>&1; then
-            log_msg "SMOKE FAIL: DNS lookup cloudflare.com via 192.168.9.1 failed."
+        if ! nslookup cloudflare.com "$_lan_ip" >/dev/null 2>&1; then
+            log_msg "SMOKE FAIL: DNS lookup cloudflare.com via $_lan_ip failed."
             return 1
         fi
+    fi
+    _test_dom="medium.com"
+    if [ -f "${DOMAINS_FILE:-/jffs/addons/sing-box-script/domains.txt}" ]; then
+        _first_dom=$(sed 's/#.*//; s/[[:space:]]//g' "${DOMAINS_FILE:-/jffs/addons/sing-box-script/domains.txt}" | awk 'NF {print; exit}')
+        [ -n "$_first_dom" ] && _test_dom="$_first_dom"
+    fi
+    if ! nslookup "$_test_dom" "$_lan_ip" 2>/dev/null | grep -Eq '198\.(18|19)\.'; then
+        sleep 2
+        if ! nslookup "$_test_dom" "$_lan_ip" 2>/dev/null | grep -Eq '198\.(18|19)\.'; then
+            log_msg "SMOKE FAIL: Fake-IP DNS check for $_test_dom via $_lan_ip did not return 198.18.0.0/15."
+            return 1
+        fi
+    fi
+    _delay_resp=$(curl -fsS --max-time 8 \
+        -H "Authorization: Bearer ${API_SECRET:-}" \
+        "http://127.0.0.1:${API_PORT}/proxies/oracle/delay?timeout=5000&url=http://cp.cloudflare.com/generate_204" 2>/dev/null || true)
+    if ! printf '%s' "$_delay_resp" | jq -e '.delay and (.delay | tonumber) > 0' >/dev/null 2>&1; then
+        log_msg "SMOKE FAIL: oracle upstream delay probe failed ($_delay_resp)."
+        return 1
     fi
     return 0
 }
@@ -175,6 +196,7 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
     new_major="${new_ver%%.*}"
     sb_asset_url=$(jq -r '.assets[]? | select(.name | endswith("linux-arm64-musl.tar.gz")) | .browser_download_url' "$TMP/sb_rel.json" | head -n 1)
     sb_asset_name=$(jq -r '.assets[]? | select(.name | endswith("linux-arm64-musl.tar.gz")) | .name' "$TMP/sb_rel.json" | head -n 1)
+    sb_asset_digest=$(jq -r '.assets[]? | select(.name | endswith("linux-arm64-musl.tar.gz")) | .digest // ""' "$TMP/sb_rel.json" | head -n 1)
     sb_sum_url=$(jq -r '.assets[]? | select(.name == "checksums.txt" or (.name | endswith("linux-arm64-musl.tar.gz.sha256"))) | .browser_download_url' "$TMP/sb_rel.json" | head -n 1)
 
     if [ -z "$new_ver" ] || [ -z "$sb_asset_url" ]; then
@@ -201,14 +223,33 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
             EXIT_ERR=1
         else
             sum_ok=1
-            if [ -n "$sb_sum_url" ] && curl -fsSL --max-time 20 "$sb_sum_url" -o "$TMP/sb.sum"; then
-                expected_sum=$(awk -v f="$sb_asset_name" 'NF>=2 && $2==f {print $1; exit} NF==1 {print $1; exit}' "$TMP/sb.sum")
-                actual_sum=$(sha256sum "$TMP/sb.tar.gz" | awk '{print $1}')
-                if [ -n "$expected_sum" ] && [ "$expected_sum" != "$actual_sum" ]; then
-                    log_msg "ERROR: SHA256 mismatch for $sb_asset_name (expected $expected_sum, got $actual_sum)."
-                    sum_ok=0
-                fi
-            fi
+            actual_sum=$(sha256sum "$TMP/sb.tar.gz" | awk '{print $1}')
+            case "$sb_asset_digest" in
+                sha256:*)
+                    expected_sum="${sb_asset_digest#sha256:}"
+                    if [ "$expected_sum" != "$actual_sum" ]; then
+                        log_msg "ERROR: SHA256 digest mismatch for $sb_asset_name (expected $expected_sum, got $actual_sum)."
+                        sum_ok=0
+                    else
+                        log_msg "SHA256 verified via GitHub release digest."
+                    fi
+                    ;;
+                *)
+                    if [ -n "$sb_sum_url" ] && curl -fsSL --max-time 20 "$sb_sum_url" -o "$TMP/sb.sum"; then
+                        expected_sum=$(awk -v f="$sb_asset_name" 'NF>=2 && $2==f {print $1; exit} NF==1 {print $1; exit}' "$TMP/sb.sum")
+                        if [ -n "$expected_sum" ] && [ "$expected_sum" != "$actual_sum" ]; then
+                            log_msg "ERROR: SHA256 mismatch for $sb_asset_name (expected $expected_sum, got $actual_sum)."
+                            sum_ok=0
+                        elif [ -n "$expected_sum" ]; then
+                            log_msg "SHA256 verified via checksum asset."
+                        else
+                            log_msg "WARN: No matching SHA256 entry found for $sb_asset_name."
+                        fi
+                    else
+                        log_msg "WARN: No SHA256 digest available for $sb_asset_name."
+                    fi
+                    ;;
+            esac
             if [ "$sum_ok" -eq 0 ]; then
                 core_status="checksum-error ($new_ver)"
                 EXIT_ERR=1
@@ -256,6 +297,10 @@ if curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
                                 sleep 1
                                 cp -p "$SB_BAK" "$SB_BIN" && chmod 755 "$SB_BIN"
                                 "$SBS_BIN" start >/dev/null 2>&1 || true
+                                if ! run_core_smoke_tests "$cur_ver"; then
+                                    log_msg "CRITICAL: Rollback smoke tests ALSO failed for $cur_ver; forcing AdGuard Home to direct DNS."
+                                    "$SBS_BIN" agh-direct 1 >/dev/null 2>&1 || true
+                                fi
                                 core_version="$cur_ver"
                                 core_status="rolled-back ($new_ver -> $cur_ver)"
                                 EXIT_ERR=1

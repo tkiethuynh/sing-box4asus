@@ -280,7 +280,7 @@ CONF_FOR_SUB2=""
 BRANCH_URL="https://raw.githubusercontent.com/tkiethuynh/sing-box4asus/main"
 SB_URL="https://api.github.com/repos/SagerNet/sing-box/releases"
 EOF
-    chmod 664 "$1"
+    chmod 600 "$1"
 }
 
 create_sbs_monitor() {
@@ -292,6 +292,7 @@ SB_PATH="/opt/root/sing-box/sing-box"
 NAT_SCRIPT="/jffs/scripts/nat-start"
 LANG_RU="/jffs/addons/sing-box-script/sbs-lang-ru"
 LANG_EN="/jffs/addons/sing-box-script/sbs-lang-en"
+FAILSAFE_FLAG="/tmp/sbs-failsafe.active"
 source "/opt/root/sing-box/configs/sbs-conf"
 SB_CONFIG="/opt/root/sing-box/configs/$USED_CONF"
 WAN_IPS=$(nvram show 2>/dev/null | grep -E ^wan[0-9]_ipaddr=[1-9] | grep -v _x= | cut -d= -f2)
@@ -307,6 +308,16 @@ BR0_ADDRESS=$(ip -4 addr show dev br0 | awk "/inet /{print \$2}" | cut -d/ -f1)
 m_log_msg() {
     echo "$1"
     logger -t "sbs-monitor" "$1"
+}
+
+rotate_sb_log() {
+    if [ -f /tmp/sing-box.log ]; then
+        _sz=$(wc -c < /tmp/sing-box.log 2>/dev/null || echo 0)
+        if [ "${_sz:-0}" -gt 524288 ]; then
+            cp /tmp/sing-box.log /tmp/sing-box.log.1 2>/dev/null || true
+            : > /tmp/sing-box.log 2>/dev/null || true
+        fi
+    fi
 }
 
 m_update_script() {
@@ -325,16 +336,53 @@ m_get_main_ips() {
     done
 }
 
+m_agh_fw_missing() {
+    iptables -t mangle -C PREROUTING -i br+ -j SBS-MANGLE 2>/dev/null || return 0
+    iptables -t mangle -C PREROUTING -i lo -j SBS-MANGLE 2>/dev/null || return 0
+    _tbl=$(ip -4 route show table "$ROUTE_TABLE" 2>/dev/null || true)
+    printf "%s\n" "$_tbl" | grep -q "^local default dev lo" || return 0
+    _missing=0
+    while read -r _dst _kw _dev _rest; do
+        [ "$_kw" = "dev" ] || continue
+        case "$_dev" in
+            br*)
+                case "$_dst" in
+                    */*)
+                        printf "%s\n" "$_tbl" | grep -q "^${_dst} dev ${_dev} " || _missing=1
+                        ;;
+                esac
+                ;;
+        esac
+    done <<EOF
+$(ip -4 route show table main 2>/dev/null)
+EOF
+    [ "$_missing" -eq 1 ] && return 0
+    return 1
+}
+
 sbs_monitor_rr() {
     route_in_process=0
+    last_ts=0
 
-  { ip monitor route | while read _; do
+  { ip monitor route | while IFS= read -r _rline; do
+        case "$_rline" in
+            *"table $ROUTE_TABLE"*) continue ;;
+        esac
+        [ -f "$FAILSAFE_FLAG" ] && continue
+        _now=$(date +%s 2>/dev/null || echo 0)
+        if [ "${_now:-0}" -gt 0 ] && [ "$((_now - last_ts))" -lt 3 ]; then
+            continue
+        fi
         if [ "$route_in_process" -eq 0 ]; then
             route_in_process=1
+            last_ts="${_now:-0}"
             if ! ps w | grep "[s]ing-box run" >/dev/null 2>&1; then
-                [ -n "$S_MEMLIM" ] && export GOMEMLIMIT=${S_MEMLIM}MiB
-                [ -n "$K_GOGC" ] && export GOGC=$K_GOGC
-                $SB_PATH run -c "$SB_CONFIG" >/tmp/sing-box.log 2>&1 &
+                if [ ! -f "$FAILSAFE_FLAG" ]; then
+                    rotate_sb_log
+                    [ -n "$S_MEMLIM" ] && export GOMEMLIMIT=${S_MEMLIM}MiB
+                    [ -n "$K_GOGC" ] && export GOGC=$K_GOGC
+                    $SB_PATH run -c "$SB_CONFIG" >>/tmp/sing-box.log 2>&1 &
+                fi
             fi
             if { [ -n "$TUN_INTERFACE" ] || [ -n "$TPROXY_PORT" ]; } && [ -n "$ROUTE_TABLE" ] && { [ -n "$DEVICE_IPS" ] || { [ -n "$FAKEIP_SUBNET" ] && [ -n "$DEVICE_FIPS" ]; }; } && [ -n "$FW_MARK" ]; then
                 [ -f "$NAT_SCRIPT" ] && sed -i "/sing-box-script-mangle/d" "$NAT_SCRIPT"
@@ -471,11 +519,14 @@ iptables -t mangle -I SBS-MANGLE -p udp -m set --match-set $setname src -d $BR0_
                 m_update_script $NAT_SCRIPT ") & # sing-box-script-mangle"
             fi
             if { [ -n "$TUN_INTERFACE" ] || [ -n "$TPROXY_PORT" ]; } && [ -n "$ROUTE_TABLE" ] && [ -z "$DEVICE_IPS" ] && [ -z "$DEVICE_FIPS" ] && [ -n "$FAKEIP_SUBNET" ] && [ -n "$FW_MARK" ]; then
-                /jffs/addons/sing-box-script/sbs firewall >/dev/null 2>&1
+                if ps w | grep "[s]ing-box run" >/dev/null 2>&1 && m_agh_fw_missing; then
+                    /jffs/addons/sing-box-script/sbs firewall >/dev/null 2>&1
+                fi
             fi
-            if { [ -n "$TUN_INTERFACE" ] || [ -n "$TPROXY_PORT" ]; } && [ -n "$ROUTE_TABLE" ] && [ -n "$FW_MARK" ]; then
+            if { [ -n "$TUN_INTERFACE" ] || [ -n "$TPROXY_PORT" ]; } && [ -n "$ROUTE_TABLE" ] && [ -n "$FW_MARK" ] && [ ! -f "$FAILSAFE_FLAG" ]; then
                 if [ -n "$TPROXY_PORT" ] && [ -z "$TUN_INTERFACE" ]; then
-                    ip route replace local 0.0.0.0/0 dev lo table $ROUTE_TABLE 2>/dev/null
+                    ip -4 route show table "$ROUTE_TABLE" 2>/dev/null | grep -q "^local default dev lo" || \
+                        ip route add local 0.0.0.0/0 dev lo table "$ROUTE_TABLE" 2>/dev/null || true
                 else
                     ip route add default dev $TUN_INTERFACE table $ROUTE_TABLE 2>/dev/null
                     echo 2 > /proc/sys/net/ipv4/conf/$TUN_INTERFACE/rp_filter
@@ -484,7 +535,8 @@ iptables -t mangle -I SBS-MANGLE -p udp -m set --match-set $setname src -d $BR0_
         fi
     done } &
 
-    ip monitor rule | while read line; do
+    ip monitor rule | while IFS= read -r line; do
+        [ -f "$FAILSAFE_FLAG" ] && continue
         if { [ -n "$TUN_INTERFACE" ] || [ -n "$TPROXY_PORT" ]; } && [ -n "$ROUTE_TABLE" ] && [ -n "$FW_MARK" ]; then
             case "$FW_MARK" in
                 */*) _fm="$FW_MARK" ;;
@@ -520,27 +572,33 @@ if [ -n "$TPROXY_PORT" ] && [ -z "$TUN_INTERFACE" ]; then
     (
         fail_safe_active=0
         while true; do
+            rotate_sb_log
             if ! ps w | grep "[s]ing-box run" >/dev/null 2>&1; then
                 m_log_msg "sing-box not running; attempting restart..."
                 [ -n "$S_MEMLIM" ] && export GOMEMLIMIT=${S_MEMLIM}MiB
                 [ -n "$K_GOGC" ] && export GOGC=$K_GOGC
-                $SB_PATH run -c "$SB_CONFIG" >/tmp/sing-box.log 2>&1 &
+                $SB_PATH run -c "$SB_CONFIG" >>/tmp/sing-box.log 2>&1 &
                 sleep 5
                 if ! ps w | grep "[s]ing-box run" >/dev/null 2>&1; then
                     if [ "$fail_safe_active" -eq 0 ]; then
                         m_log_msg "sing-box failed to restart; engaging fail-safe (removing TPROXY & restoring direct DNS)."
+                        touch "$FAILSAFE_FLAG"
                         /jffs/addons/sing-box-script/sbs firewall-down >/dev/null 2>&1
                         [ "${AGH_INTEGRATION:-0}" = "1" ] && /jffs/addons/sing-box-script/sbs agh-direct 1 >/dev/null 2>&1
                         fail_safe_active=1
                     fi
+                    sleep 30
+                    continue
                 elif [ "$fail_safe_active" -eq 1 ]; then
                     m_log_msg "sing-box recovered; re-applying TPROXY and AdGuard Home upstream."
+                    rm -f "$FAILSAFE_FLAG"
                     /jffs/addons/sing-box-script/sbs firewall >/dev/null 2>&1
                     [ "${AGH_INTEGRATION:-0}" = "1" ] && /jffs/addons/sing-box-script/sbs agh-singbox 1 >/dev/null 2>&1
                     fail_safe_active=0
                 fi
             elif [ "$fail_safe_active" -eq 1 ]; then
                 m_log_msg "sing-box recovered; re-applying TPROXY and AdGuard Home upstream."
+                rm -f "$FAILSAFE_FLAG"
                 /jffs/addons/sing-box-script/sbs firewall >/dev/null 2>&1
                 [ "${AGH_INTEGRATION:-0}" = "1" ] && /jffs/addons/sing-box-script/sbs agh-singbox 1 >/dev/null 2>&1
                 fail_safe_active=0
@@ -553,7 +611,7 @@ fi
 sbs_monitor_rr 2>/dev/null
 '
     echo "$script_content" > "$script_path"
-    chmod +x "$script_path"
+    chmod 755 "$script_path"
 }
 
 check_file_existence_and_download() {
@@ -688,7 +746,7 @@ manage_iptables() {
 }
 
 is_running() {
-    ps | grep -v grep | grep -q "$SB_NAME"
+    ps w | grep -q "[s]ing-box run"
 }
 
 get_sbs_version() {
@@ -1049,114 +1107,140 @@ populate_dst_ipset() {
 }
 
 apply_agh_fakeip_firewall() {
-    load_conf_and_lang
-    apply_ts_mss
-    is_agh_fakeip_mode || return 0
-    lsmod | grep -q "^xt_TPROXY " || modprobe xt_TPROXY 2>/dev/null || true
-    lsmod | grep -q "^xt_socket " || modprobe xt_socket 2>/dev/null || true
-    local _fm_mask _sm_mask _prio
-    _fm_mask=$(normalize_mark "$FW_MARK")
-    _sm_mask=$(normalize_mark "${SELF_MARK:-0x4000}")
-    _prio="${RULE_PRIO:-100}"
-
-    populate_dst_ipset
-
-    if [ -n "$TPROXY_PORT" ] && [ -z "$TUN_INTERFACE" ]; then
-        ip route replace local 0.0.0.0/0 dev lo table "$ROUTE_TABLE"
-        ip -4 route show table main | awk '$2 == "dev" && $3 ~ /^br/ && $1 ~ /\// {print $1, $3}' | while read -r _lan_cidr _lan_dev; do
-            ip route replace "$_lan_cidr" dev "$_lan_dev" scope link table "$ROUTE_TABLE" 2>/dev/null || true
+    mkdir -p /var/lock 2>/dev/null || true
+    (
+        _fl_w=0
+        while ! /usr/bin/flock -xn 9; do
+            _fl_w=$((_fl_w + 1))
+            [ "$_fl_w" -ge 15 ] && exit 0
+            sleep 1
         done
-    else
-        ip route replace default dev "$TUN_INTERFACE" table "$ROUTE_TABLE"
-    fi
-    while ip rule show | grep -q "from all fwmark ${FW_MARK%%/*}.* lookup $ROUTE_TABLE"; do
-        ip rule del fwmark "$_fm_mask" lookup "$ROUTE_TABLE" 2>/dev/null || \
-        ip rule del lookup "$ROUTE_TABLE" 2>/dev/null || break
-    done
-    ip rule add fwmark "$_fm_mask" lookup "$ROUTE_TABLE" priority "$_prio"
+        load_conf_and_lang
+        apply_ts_mss
+        is_agh_fakeip_mode || exit 0
+        lsmod | grep -q "^xt_TPROXY " || modprobe xt_TPROXY 2>/dev/null || true
+        lsmod | grep -q "^xt_socket " || modprobe xt_socket 2>/dev/null || true
+        local _fm_mask _sm_mask _prio _tbl_routes _rule_cnt
+        _fm_mask=$(normalize_mark "$FW_MARK")
+        _sm_mask=$(normalize_mark "${SELF_MARK:-0x4000}")
+        _prio="${RULE_PRIO:-100}"
 
-    while iptables -t mangle -D PREROUTING -p tcp -m socket --transparent -j SBS-DIVERT 2>/dev/null; do :; done
-    while iptables -t mangle -D PREROUTING -p udp -m socket --transparent -j SBS-DIVERT 2>/dev/null; do :; done
-    while iptables -t mangle -D PREROUTING -i br+ -j SBS-MANGLE 2>/dev/null; do :; done
-    while iptables -t mangle -D PREROUTING -i lo -j SBS-MANGLE 2>/dev/null; do :; done
-    while iptables -t mangle -D PREROUTING -j SBS-MANGLE 2>/dev/null; do :; done
-    while iptables -t mangle -D OUTPUT -j SBS-OUTPUT 2>/dev/null; do :; done
+        populate_dst_ipset
 
-    iptables -t mangle -N SBS-DIVERT 2>/dev/null || iptables -t mangle -F SBS-DIVERT
-    iptables -t mangle -A SBS-DIVERT -j MARK --set-mark "$_fm_mask"
-    iptables -t mangle -A SBS-DIVERT -j ACCEPT
-
-    iptables -t mangle -N SBS-MANGLE 2>/dev/null || iptables -t mangle -F SBS-MANGLE
-    iptables -t mangle -A SBS-MANGLE -d 127.0.0.0/8 -j RETURN
-    iptables -t mangle -A SBS-MANGLE -d 192.168.0.0/16 -j RETURN
-    iptables -t mangle -A SBS-MANGLE -d 100.64.0.0/10 -j RETURN
-    if [ -n "$TPROXY_PORT" ] && [ -z "$TUN_INTERFACE" ]; then
-        iptables -t mangle -A SBS-MANGLE -d "$FAKEIP_SUBNET" -p tcp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$_fm_mask"
-        iptables -t mangle -A SBS-MANGLE -d "$FAKEIP_SUBNET" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$_fm_mask"
-        if ipset list sbsdst-ipset >/dev/null 2>&1; then
-            iptables -t mangle -A SBS-MANGLE -m set --match-set sbsdst-ipset dst -p tcp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$_fm_mask"
-            iptables -t mangle -A SBS-MANGLE -m set --match-set sbsdst-ipset dst -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$_fm_mask"
+        _tbl_routes=$(ip -4 route show table "$ROUTE_TABLE" 2>/dev/null || true)
+        if [ -n "$TPROXY_PORT" ] && [ -z "$TUN_INTERFACE" ]; then
+            printf '%s\n' "$_tbl_routes" | grep -q "^local default dev lo" || \
+                ip route replace local 0.0.0.0/0 dev lo table "$ROUTE_TABLE"
+            ip -4 route show table main | awk '$2 == "dev" && $3 ~ /^br/ && $1 ~ /\// {print $1, $3}' | while read -r _lan_cidr _lan_dev; do
+                printf '%s\n' "$_tbl_routes" | grep -q "^${_lan_cidr} dev ${_lan_dev} " || \
+                    ip route replace "$_lan_cidr" dev "$_lan_dev" scope link table "$ROUTE_TABLE" 2>/dev/null || true
+            done
+        else
+            printf '%s\n' "$_tbl_routes" | grep -q "^default dev ${TUN_INTERFACE}" || \
+                ip route replace default dev "$TUN_INTERFACE" table "$ROUTE_TABLE"
         fi
-    else
-        iptables -t mangle -A SBS-MANGLE -d "$FAKEIP_SUBNET" -j MARK --set-mark "$_fm_mask"
-        if ipset list sbsdst-ipset >/dev/null 2>&1; then
-            iptables -t mangle -A SBS-MANGLE -m set --match-set sbsdst-ipset dst -j MARK --set-mark "$_fm_mask"
+        _rule_cnt=$(ip rule show | grep -c "from all fwmark ${FW_MARK%%/*}.* lookup $ROUTE_TABLE" 2>/dev/null || true)
+        if [ "${_rule_cnt:-0}" -ne 1 ] || ! ip rule show | grep -q "^${_prio}:.*from all fwmark ${_fm_mask} lookup ${ROUTE_TABLE}[[:space:]]*$"; then
+            while ip rule show | grep -q "from all fwmark ${FW_MARK%%/*}.* lookup $ROUTE_TABLE"; do
+                ip rule del fwmark "$_fm_mask" lookup "$ROUTE_TABLE" 2>/dev/null || \
+                ip rule del lookup "$ROUTE_TABLE" 2>/dev/null || break
+            done
+            ip rule add fwmark "$_fm_mask" lookup "$ROUTE_TABLE" priority "$_prio"
         fi
-    fi
 
-    iptables -t mangle -N SBS-OUTPUT 2>/dev/null || iptables -t mangle -F SBS-OUTPUT
-    iptables -t mangle -A SBS-OUTPUT -m mark --mark "$_sm_mask" -j RETURN
-    iptables -t mangle -A SBS-OUTPUT -d 127.0.0.0/8 -j RETURN
-    iptables -t mangle -A SBS-OUTPUT -d 192.168.0.0/16 -j RETURN
-    iptables -t mangle -A SBS-OUTPUT -d 100.64.0.0/10 -j RETURN
-    iptables -t mangle -A SBS-OUTPUT -d "$FAKEIP_SUBNET" -p tcp -j MARK --set-mark "$_fm_mask"
-    iptables -t mangle -A SBS-OUTPUT -d "$FAKEIP_SUBNET" -p udp -j MARK --set-mark "$_fm_mask"
-    if ipset list sbsdst-ipset >/dev/null 2>&1; then
-        iptables -t mangle -A SBS-OUTPUT -m set --match-set sbsdst-ipset dst -p tcp -j MARK --set-mark "$_fm_mask"
-        iptables -t mangle -A SBS-OUTPUT -m set --match-set sbsdst-ipset dst -p udp -j MARK --set-mark "$_fm_mask"
-    fi
+        while iptables -t mangle -D PREROUTING -p tcp -m socket --transparent -j SBS-DIVERT 2>/dev/null; do :; done
+        while iptables -t mangle -D PREROUTING -p udp -m socket --transparent -j SBS-DIVERT 2>/dev/null; do :; done
+        while iptables -t mangle -D PREROUTING -i br+ -j SBS-MANGLE 2>/dev/null; do :; done
+        while iptables -t mangle -D PREROUTING -i lo -j SBS-MANGLE 2>/dev/null; do :; done
+        while iptables -t mangle -D PREROUTING -j SBS-MANGLE 2>/dev/null; do :; done
+        while iptables -t mangle -D OUTPUT -j SBS-OUTPUT 2>/dev/null; do :; done
 
-    if [ -n "$TPROXY_PORT" ] && [ -z "$TUN_INTERFACE" ]; then
-        iptables -t mangle -I PREROUTING -i lo -j SBS-MANGLE
-        iptables -t mangle -I PREROUTING -i br+ -j SBS-MANGLE
-        iptables -t mangle -I PREROUTING 1 -p udp -m socket --transparent -j SBS-DIVERT 2>/dev/null || true
-        iptables -t mangle -I PREROUTING 1 -p tcp -m socket --transparent -j SBS-DIVERT 2>/dev/null || true
-        iptables -t mangle -A OUTPUT -j SBS-OUTPUT
-    else
-        iptables -t mangle -I PREROUTING -i br+ -j SBS-MANGLE
-        iptables -t mangle -A OUTPUT -j SBS-OUTPUT
-    fi
+        iptables -t mangle -N SBS-DIVERT 2>/dev/null || iptables -t mangle -F SBS-DIVERT
+        iptables -t mangle -A SBS-DIVERT -j MARK --set-mark "$_fm_mask"
+        iptables -t mangle -A SBS-DIVERT -j ACCEPT
+
+        iptables -t mangle -N SBS-MANGLE 2>/dev/null || iptables -t mangle -F SBS-MANGLE
+        iptables -t mangle -A SBS-MANGLE -d 127.0.0.0/8 -j RETURN
+        iptables -t mangle -A SBS-MANGLE -d 192.168.0.0/16 -j RETURN
+        iptables -t mangle -A SBS-MANGLE -d 100.64.0.0/10 -j RETURN
+        if [ -n "$TPROXY_PORT" ] && [ -z "$TUN_INTERFACE" ]; then
+            iptables -t mangle -A SBS-MANGLE -d "$FAKEIP_SUBNET" -p tcp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$_fm_mask"
+            iptables -t mangle -A SBS-MANGLE -d "$FAKEIP_SUBNET" -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$_fm_mask"
+            if ipset list sbsdst-ipset >/dev/null 2>&1; then
+                iptables -t mangle -A SBS-MANGLE -m set --match-set sbsdst-ipset dst -p tcp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$_fm_mask"
+                iptables -t mangle -A SBS-MANGLE -m set --match-set sbsdst-ipset dst -p udp -j TPROXY --on-port "$TPROXY_PORT" --tproxy-mark "$_fm_mask"
+            fi
+        else
+            iptables -t mangle -A SBS-MANGLE -d "$FAKEIP_SUBNET" -j MARK --set-mark "$_fm_mask"
+            if ipset list sbsdst-ipset >/dev/null 2>&1; then
+                iptables -t mangle -A SBS-MANGLE -m set --match-set sbsdst-ipset dst -j MARK --set-mark "$_fm_mask"
+            fi
+        fi
+
+        iptables -t mangle -N SBS-OUTPUT 2>/dev/null || iptables -t mangle -F SBS-OUTPUT
+        iptables -t mangle -A SBS-OUTPUT -m mark --mark "$_sm_mask" -j RETURN
+        iptables -t mangle -A SBS-OUTPUT -d 127.0.0.0/8 -j RETURN
+        iptables -t mangle -A SBS-OUTPUT -d 192.168.0.0/16 -j RETURN
+        iptables -t mangle -A SBS-OUTPUT -d 100.64.0.0/10 -j RETURN
+        iptables -t mangle -A SBS-OUTPUT -d "$FAKEIP_SUBNET" -p tcp -j MARK --set-mark "$_fm_mask"
+        iptables -t mangle -A SBS-OUTPUT -d "$FAKEIP_SUBNET" -p udp -j MARK --set-mark "$_fm_mask"
+        if ipset list sbsdst-ipset >/dev/null 2>&1; then
+            iptables -t mangle -A SBS-OUTPUT -m set --match-set sbsdst-ipset dst -p tcp -j MARK --set-mark "$_fm_mask"
+            iptables -t mangle -A SBS-OUTPUT -m set --match-set sbsdst-ipset dst -p udp -j MARK --set-mark "$_fm_mask"
+        fi
+
+        if [ -n "$TPROXY_PORT" ] && [ -z "$TUN_INTERFACE" ]; then
+            iptables -t mangle -I PREROUTING -i lo -j SBS-MANGLE
+            iptables -t mangle -I PREROUTING -i br+ -j SBS-MANGLE
+            iptables -t mangle -I PREROUTING 1 -p udp -m socket --transparent -j SBS-DIVERT 2>/dev/null || true
+            iptables -t mangle -I PREROUTING 1 -p tcp -m socket --transparent -j SBS-DIVERT 2>/dev/null || true
+            iptables -t mangle -A OUTPUT -j SBS-OUTPUT
+        else
+            iptables -t mangle -I PREROUTING -i br+ -j SBS-MANGLE
+            iptables -t mangle -A OUTPUT -j SBS-OUTPUT
+        fi
+    ) 9>/var/lock/sbs-fw.lock
 }
 
 teardown_agh_fakeip_firewall() {
-    load_conf_and_lang
-    local _fm_mask
-    _fm_mask=$(normalize_mark "${FW_MARK:-0x2000}")
-    while iptables -t mangle -D PREROUTING -p tcp -m socket --transparent -j SBS-DIVERT 2>/dev/null; do :; done
-    while iptables -t mangle -D PREROUTING -p udp -m socket --transparent -j SBS-DIVERT 2>/dev/null; do :; done
-    while iptables -t mangle -D PREROUTING -i br+ -j SBS-MANGLE 2>/dev/null; do :; done
-    while iptables -t mangle -D PREROUTING -i lo -j SBS-MANGLE 2>/dev/null; do :; done
-    while iptables -t mangle -D PREROUTING -j SBS-MANGLE 2>/dev/null; do :; done
-    while iptables -t mangle -D OUTPUT -j SBS-OUTPUT 2>/dev/null; do :; done
-    iptables -t mangle -F SBS-DIVERT 2>/dev/null || true
-    iptables -t mangle -X SBS-DIVERT 2>/dev/null || true
-    iptables -t mangle -F SBS-MANGLE 2>/dev/null || true
-    iptables -t mangle -X SBS-MANGLE 2>/dev/null || true
-    iptables -t mangle -F SBS-OUTPUT 2>/dev/null || true
-    iptables -t mangle -X SBS-OUTPUT 2>/dev/null || true
-    if [ -n "${ROUTE_TABLE:-}" ]; then
-        while ip rule show | grep -q "from all fwmark ${FW_MARK%%/*}.* lookup $ROUTE_TABLE"; do
-            ip rule del fwmark "$_fm_mask" lookup "$ROUTE_TABLE" 2>/dev/null || \
-            ip rule del lookup "$ROUTE_TABLE" 2>/dev/null || break
+    mkdir -p /var/lock 2>/dev/null || true
+    (
+        _fl_w=0
+        while ! /usr/bin/flock -xn 9; do
+            _fl_w=$((_fl_w + 1))
+            [ "$_fl_w" -ge 15 ] && exit 0
+            sleep 1
         done
-        ip route flush table "$ROUTE_TABLE" 2>/dev/null || true
-    fi
-    ipset destroy sbsdst-ipset 2>/dev/null || true
+        load_conf_and_lang
+        local _fm_mask
+        _fm_mask=$(normalize_mark "${FW_MARK:-0x2000}")
+        while iptables -t mangle -D PREROUTING -p tcp -m socket --transparent -j SBS-DIVERT 2>/dev/null; do :; done
+        while iptables -t mangle -D PREROUTING -p udp -m socket --transparent -j SBS-DIVERT 2>/dev/null; do :; done
+        while iptables -t mangle -D PREROUTING -i br+ -j SBS-MANGLE 2>/dev/null; do :; done
+        while iptables -t mangle -D PREROUTING -i lo -j SBS-MANGLE 2>/dev/null; do :; done
+        while iptables -t mangle -D PREROUTING -j SBS-MANGLE 2>/dev/null; do :; done
+        while iptables -t mangle -D OUTPUT -j SBS-OUTPUT 2>/dev/null; do :; done
+        iptables -t mangle -F SBS-DIVERT 2>/dev/null || true
+        iptables -t mangle -X SBS-DIVERT 2>/dev/null || true
+        iptables -t mangle -F SBS-MANGLE 2>/dev/null || true
+        iptables -t mangle -X SBS-MANGLE 2>/dev/null || true
+        iptables -t mangle -F SBS-OUTPUT 2>/dev/null || true
+        iptables -t mangle -X SBS-OUTPUT 2>/dev/null || true
+        if [ -n "${ROUTE_TABLE:-}" ]; then
+            while ip rule show | grep -q "from all fwmark ${FW_MARK%%/*}.* lookup $ROUTE_TABLE"; do
+                ip rule del fwmark "$_fm_mask" lookup "$ROUTE_TABLE" 2>/dev/null || \
+                ip rule del lookup "$ROUTE_TABLE" 2>/dev/null || break
+            done
+            ip route flush table "$ROUTE_TABLE" 2>/dev/null || true
+        fi
+        ipset destroy sbsdst-ipset 2>/dev/null || true
+    ) 9>/var/lock/sbs-fw.lock
 }
 
 agh_set_upstream() {
     local _mode="${1:-direct}"
     local _flush="${2:-0}"
+    local _allow_restart="${3:-1}"
     local _yaml="/opt/etc/AdGuardHome/AdGuardHome.yaml"
     local _init="/opt/etc/init.d/S99AdGuardHome"
     local _port="${AGH_DNS_PORT:-5354}"
@@ -1211,8 +1295,8 @@ agh_set_upstream() {
         log_msg "Switched AdGuard Home upstream to $_mode."
     fi
     rm -f "$_tmp"
-    if [ "$_changed" -eq 1 ] || [ "$_flush" = "1" ]; then
-        if [ -x "$_init" ]; then
+    if [ "$_allow_restart" = "1" ] && { [ "$_changed" -eq 1 ] || [ "$_flush" = "1" ]; }; then
+        if [ -x "$_init" ] && pidof AdGuardHome >/dev/null 2>&1; then
             "$_init" restart >/dev/null 2>&1 || log_msg "WARN: S99AdGuardHome restart returned non-zero."
         fi
     fi
@@ -1226,11 +1310,14 @@ build_config() {
     local _cidr_file="${DEST_CIDRS_FILE:-/jffs/addons/sing-box-script/cidrs.txt}"
     local _rs_file="${RULE_SETS_FILE:-/jffs/addons/sing-box-script/rulesets.json}"
     local _dom_json="[]" _cidr_json="[]" _rs_json="[]" _rs_tags_json="[]"
-    local _self_dec _fakeip_cidr _api_listen _api_secret _oracle_host _oracle_port _dns_port _tproxy_port
+    local _self_dec _fakeip_cidr _api_listen _api_secret _oracle_host _oracle_port _dns_port _tproxy_port _lan_ip _api_port
     _self_dec=$(printf '%d' "${SELF_MARK:-0x4000}")
     _fakeip_cidr="${FAKEIP_SUBNET:-198.18.0.0/15}"
     _api_listen="${API_LISTEN:-0.0.0.0:9090}"
     _api_secret="${API_SECRET:-}"
+    _api_port="${_api_listen##*:}"
+    [ -n "$_api_port" ] || _api_port="9090"
+    _lan_ip="${BR0_ADDRESS:-192.168.9.1}"
     _oracle_host="${ORACLE_HOST:-100.78.236.61}"
     _oracle_port="${ORACLE_PORT:-1080}"
     _dns_port="${AGH_DNS_PORT:-5354}"
@@ -1260,21 +1347,21 @@ build_config() {
         --argjson self_mark "$_self_dec" \
         --arg api_listen "$_api_listen" \
         --arg api_secret "$_api_secret" \
+        --arg lan_origin "http://${_lan_ip}:${_api_port}" \
     '
     {
       log: { level: "warn", timestamp: true },
       dns: {
         servers: [
           { tag: "cf-dot-1", type: "tls", server: "1.1.1.1", server_port: 853 },
-          { tag: "cf-dot-2", type: "tls", server: "1.0.0.1", server_port: 853 },
           { tag: "fakeip", type: "fakeip", inet4_range: $fakeip_cidr }
         ],
         rules: (
           [ { query_type: ["AAAA"], action: "predefined", rcode: "NOERROR" } ]
           + (if ($domains | length) > 0 then [ { domain_suffix: $domains, query_type: ["HTTPS", "SVCB"], action: "predefined", rcode: "NOERROR" } ] else [] end)
           + (if ($rs_tags | length) > 0 then [ { rule_set: $rs_tags, query_type: ["HTTPS", "SVCB"], action: "predefined", rcode: "NOERROR" } ] else [] end)
-          + (if ($domains | length) > 0 then [ { domain_suffix: $domains, query_type: ["A"], server: "fakeip" } ] else [] end)
-          + (if ($rs_tags | length) > 0 then [ { rule_set: $rs_tags, query_type: ["A"], server: "fakeip" } ] else [] end)
+          + (if ($domains | length) > 0 then [ { domain_suffix: $domains, query_type: ["A"], server: "fakeip", rewrite_ttl: 30 } ] else [] end)
+          + (if ($rs_tags | length) > 0 then [ { rule_set: $rs_tags, query_type: ["A"], server: "fakeip", rewrite_ttl: 30 } ] else [] end)
         ),
         final: "cf-dot-1",
         strategy: "ipv4_only",
@@ -1297,12 +1384,12 @@ build_config() {
             [
               { inbound: "dns-in", action: "hijack-dns" },
               { inbound: "tproxy-in", action: "sniff", timeout: "300ms" },
-              { inbound: "tproxy-in", protocol: "dns", action: "hijack-dns" },
-              { inbound: "tproxy-in", ip_cidr: [$fakeip_cidr], outbound: "proxy" }
+              { inbound: "tproxy-in", protocol: "dns", action: "hijack-dns" }
             ]
             + (if ($cidrs | length) > 0 then [ { inbound: "tproxy-in", ip_cidr: $cidrs, outbound: "proxy" } ] else [] end)
             + (if ($domains | length) > 0 then [ { inbound: "tproxy-in", domain_suffix: $domains, outbound: "proxy" } ] else [] end)
             + (if ($rs_tags | length) > 0 then [ { inbound: "tproxy-in", rule_set: $rs_tags, outbound: "proxy" } ] else [] end)
+            + [ { inbound: "tproxy-in", ip_cidr: [$fakeip_cidr], action: "reject" } ]
           ),
           final: "direct"
         }
@@ -1314,8 +1401,8 @@ build_config() {
           external_controller: $api_listen,
           external_ui: "/opt/root/sing-box/ui",
           secret: $api_secret,
-          access_control_allow_origin: ["*"],
-          access_control_allow_private_network: true
+          access_control_allow_origin: ["https://singbox.001060.xyz", $lan_origin],
+          access_control_allow_private_network: false
         }
       }
     }
@@ -1326,7 +1413,7 @@ build_config() {
         return 1
     fi
     mv "$_tmp" "$_cfg"
-    chmod 644 "$_cfg"
+    chmod 600 "$_cfg"
     log_msg "Built and validated $_cfg (domains=$(printf '%s' "$_dom_json" | jq 'length'), cidrs=$(printf '%s' "$_cidr_json" | jq 'length'))."
 }
 
@@ -1340,9 +1427,12 @@ firewall_reapply() {
 
 reload_sing_box() {
     build_config || return 1
-    stop_sing_box keep-boot
+    stop_sing_box reload
     sleep 2
-    start_sing_box
+    if ! start_sing_box; then
+        [ "${AGH_INTEGRATION:-0}" = "1" ] && agh_set_upstream direct 1 1
+        return 1
+    fi
 }
 
 start_sing_box() {
@@ -1386,8 +1476,17 @@ OUTPUT -o $TUN_INTERFACE -j ACCEPT"
     { [ -n "$H_MEMLIM" ] || [ -n "$S_MEMLIM" ] || [ -n "$K_GOGC" ]; } && log_msg "$MESSAGE244"
     [ -n "$S_MEMLIM" ] && export GOMEMLIMIT=${S_MEMLIM}MiB
     [ -n "$K_GOGC" ] && export GOGC=$K_GOGC
+    rm -f /tmp/sbs-failsafe.active
+    chmod 600 "$SBS_CONF" "$SB_CONFIG" 2>/dev/null || true
+    if [ -f /tmp/sing-box.log ]; then
+        _sbs_log_sz=$(wc -c < /tmp/sing-box.log 2>/dev/null || echo 0)
+        if [ "${_sbs_log_sz:-0}" -gt 524288 ]; then
+            cp /tmp/sing-box.log /tmp/sing-box.log.1 2>/dev/null || true
+            : > /tmp/sing-box.log 2>/dev/null || true
+        fi
+    fi
     log_msg "$MESSAGE20"
-    $SB_PATH run -c "$SB_CONFIG" >/tmp/sing-box.log 2>&1 &
+    $SB_PATH run -c "$SB_CONFIG" >>/tmp/sing-box.log 2>&1 &
     _sb_wait=0
     while [ "$_sb_wait" -lt 10 ]; do
         if is_running; then
@@ -1658,10 +1757,13 @@ iptables -I INPUT -p udp --dport $wan_port -j ACCEPT # sing-box-script"
 }
 
 stop_sing_box() {
-    local _keep_boot="${1:-}"
+    local _mode="${1:-}"
     load_conf_and_lang
     echo
-    kill $(ps w | grep "[s]bs-monitor" | awk '{print $1}') 2>/dev/null || true
+    for _p in $(ps w | awk -v self="$$" '/[s]bs-monitor|[i]p monitor (route|rule)/ {if ($1 != self) print $1}'); do
+        kill "$_p" 2>/dev/null || true
+    done
+    rm -f /tmp/sbs-failsafe.active
     log_msg "$MESSAGE268"
     if [ -n "$TUN_INTERFACE" ]; then
         FW_RULES="FORWARD -i $TUN_INTERFACE -j ACCEPT
@@ -1671,7 +1773,7 @@ OUTPUT -o $TUN_INTERFACE -j ACCEPT"
     fi
     log_msg "$MESSAGE32"
 # Очистка системных скриптов
-    if [ "$_keep_boot" != "keep-boot" ]; then
+    if [ "$_mode" != "shutdown" ] && [ "$_mode" != "reload" ] && [ "$_mode" != "keep-boot" ]; then
         [ -f "$SS_SCRIPT" ] && sed -i "/sing-box-script/d" "$SS_SCRIPT"
         [ -f "/jffs/scripts/post-mount" ] && sed -i "/sing-box-script/d" "/jffs/scripts/post-mount"
     fi
@@ -1713,7 +1815,13 @@ OUTPUT -o $TUN_INTERFACE -j ACCEPT"
         iptables -t nat -F SBS-NAT 2>/dev/null
         iptables -t nat -X SBS-NAT 2>/dev/null
     fi
-    [ "${AGH_INTEGRATION:-0}" = "1" ] && agh_set_upstream direct 1
+    if [ "${AGH_INTEGRATION:-0}" = "1" ]; then
+        case "$_mode" in
+            reload) : ;;
+            shutdown|keep-boot) agh_set_upstream direct 0 0 ;;
+            *) agh_set_upstream direct 1 1 ;;
+        esac
+    fi
     log_msg "$MESSAGE31"
     kill $(ps w | grep "[s]ing-box run" | awk '{print $1}') 2>/dev/null || true
     log_msg "$MESSAGE37"
@@ -3312,7 +3420,14 @@ remove_sing_box() {
         read -p "$MESSAGE18" choice
         [ -z "$choice" ] && echo "$MESSAGE173" && exit 0
         case $choice in
-            1) is_running && stop_sing_box && echo; echo "$MESSAGE174"; rm -rf $SB_DIR $JFFS_SB_DIR $LN_PATH; echo "$MESSAGE175"; exit 0 ;;
+            1)
+                is_running && stop_sing_box && echo
+                [ -f /jffs/scripts/services-stop ] && sed -i "/# sbs-shutdown/d" /jffs/scripts/services-stop
+                [ -f /jffs/scripts/firewall-start ] && sed -i "/# sbs-ts-mss/d" /jffs/scripts/firewall-start
+                [ -f /jffs/scripts/services-start ] && sed -i "/# sbs-auto-update/d" /jffs/scripts/services-start
+                cru d sbs_auto_update 2>/dev/null || true
+                rm -f /opt/bin/sbs-auto-update
+                echo "$MESSAGE174"; rm -rf $SB_DIR $JFFS_SB_DIR $LN_PATH; echo "$MESSAGE175"; exit 0 ;;
             *) echo "$MESSAGE6" ;;
         esac
     done
@@ -3357,7 +3472,7 @@ case "$1" in
     mss) apply_ts_mss ;;
     agh-direct) agh_set_upstream direct "${2:-1}" ;;
     agh-singbox) agh_set_upstream singbox "${2:-1}" ;;
-    shutdown) stop_sing_box keep-boot; echo ;;
+    shutdown) stop_sing_box shutdown; echo ;;
     regen-monitor) create_sbs_monitor "$SBS_MON" ;;
     auto-update) shift; /jffs/addons/sing-box-script/sbs-auto-update "$@" ;;
     *)
