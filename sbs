@@ -3061,6 +3061,24 @@ status_sing_box() {
     echo "$MESSAGE134"
     echo "$MESSAGE135"
     is_running && [ -n "$WAN_PORTS" ] && printf "$MESSAGE189\n" "$WAN_PORTS"
+    if [ -f "/opt/root/sing-box/update-state.json" ] && which jq >/dev/null 2>&1; then
+        _st="/opt/root/sing-box/update-state.json"
+        _last=$(jq -r '.last_run // "never"' "$_st" 2>/dev/null)
+        _cv=$(jq -r '.core_version // "?"' "$_st" 2>/dev/null)
+        _cs=$(jq -r '.core_status // "?"' "$_st" 2>/dev/null)
+        _uv=$(jq -r '.ui_version // "?"' "$_st" 2>/dev/null)
+        _us=$(jq -r '.ui_status // "?"' "$_st" 2>/dev/null)
+        _ua=$(jq -r '.upstream_update_available // false' "$_st" 2>/dev/null)
+        _usha=$(jq -r '(.upstream_latest_sha // "")[0:7]' "$_st" 2>/dev/null)
+        _udate=$(jq -r '.upstream_latest_date // ""' "$_st" 2>/dev/null)
+        _umsg=$(jq -r '.upstream_latest_msg // ""' "$_st" 2>/dev/null)
+        echo "Auto-update: $_last | Core: $_cv ($_cs) | UI: $_uv ($_us)"
+        if [ "$_ua" = "true" ]; then
+            echo "! Upstream Dr4tez/sing-box4asus has new commit $_usha ($_udate): $_umsg"
+        else
+            echo "Upstream Dr4tez/sing-box4asus: up-to-date (${_usha:-unknown})"
+        fi
+    fi
     echo
 }
 
@@ -3341,6 +3359,7 @@ case "$1" in
     agh-singbox) agh_set_upstream singbox "${2:-1}" ;;
     shutdown) stop_sing_box keep-boot; echo ;;
     regen-monitor) create_sbs_monitor "$SBS_MON" ;;
+    auto-update) shift; /jffs/addons/sing-box-script/sbs-auto-update "$@" ;;
     *)
     while true; do
         show_menu
